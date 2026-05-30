@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { api, session } from "../lib/api";
 
-// Theme colors (kept local so this file is self-contained)
 const C = {
   bg: "#0B0B0D", bg2: "#141417", card: "#17171B", line: "#26262C", line2: "#323239",
   ink: "#F4F4F5", inkSoft: "#A1A1AA", inkFaint: "#6B6B73",
@@ -15,19 +15,26 @@ export default function Login() {
   const [showPw, setShowPw] = useState(false);
   const [remember, setRemember] = useState(true);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
 
-  const handleSignIn = () => {
-    // Simple front-end check. Real authentication happens on your backend later.
+  const handleSignIn = async () => {
     if (!email || !password) {
       setError("Please enter both your email and password.");
       return;
     }
-    setError("");
-    navigate("/overview");
+    setError(""); setLoading(true);
+    try {
+      const { user, token } = await api.login({ email, password });
+      session.save(user, token);
+      navigate("/overview");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  // Let Enter key submit
-  const onKeyDown = (e) => { if (e.key === "Enter") handleSignIn(); };
+  const onKeyDown = (e) => { if (e.key === "Enter" && !loading) handleSignIn(); };
 
   return (
     <div style={{ display: "flex", minHeight: "100vh", background: C.bg, color: C.ink,
@@ -81,28 +88,15 @@ export default function Login() {
           <h2 style={{ fontSize: 30, fontWeight: 700, fontFamily: "Space Grotesk, sans-serif" }}>Welcome back</h2>
           <p style={{ fontSize: 14, color: C.inkSoft, marginTop: 6 }}>Sign in to your librarian dashboard</p>
 
-          {/* EMAIL */}
           <label style={labelStyle}>EMAIL ADDRESS</label>
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            onKeyDown={onKeyDown}
-            placeholder="librarian@tip.edu.ph"
-            style={inputStyle}
-          />
+          <input type="email" value={email} onChange={(e) => setEmail(e.target.value)}
+            onKeyDown={onKeyDown} placeholder="librarian@tip.edu.ph" style={inputStyle} />
 
-          {/* PASSWORD */}
           <label style={labelStyle}>PASSWORD</label>
           <div style={{ position: "relative" }}>
-            <input
-              type={showPw ? "text" : "password"}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={onKeyDown}
-              placeholder="••••••••"
-              style={inputStyle}
-            />
+            <input type={showPw ? "text" : "password"} value={password}
+              onChange={(e) => setPassword(e.target.value)} onKeyDown={onKeyDown}
+              placeholder="••••••••" style={inputStyle} />
             <button onClick={() => setShowPw(!showPw)} style={{
               position: "absolute", right: 14, top: 26, background: "none", border: "none",
               color: C.inkFaint, cursor: "pointer", fontSize: 12 }}>
@@ -110,7 +104,6 @@ export default function Login() {
             </button>
           </div>
 
-          {/* REMEMBER + FORGOT */}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 16 }}>
             <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: C.inkSoft, cursor: "pointer" }}>
               <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)}
@@ -123,14 +116,13 @@ export default function Login() {
 
           {error && <div style={{ color: C.red, fontSize: 13, marginTop: 14 }}>{error}</div>}
 
-          {/* SIGN IN */}
-          <button onClick={handleSignIn} style={{
+          <button onClick={handleSignIn} disabled={loading} style={{
             width: "100%", marginTop: 20, padding: 15, borderRadius: 13, border: "none",
-            background: C.yellow, color: C.bg, fontWeight: 700, fontSize: 15, cursor: "pointer" }}>
-            Sign in  →
+            background: C.yellow, color: C.bg, fontWeight: 700, fontSize: 15,
+            cursor: loading ? "wait" : "pointer", opacity: loading ? 0.7 : 1 }}>
+            {loading ? "Signing in…" : "Sign in  →"}
           </button>
 
-          {/* CREATE ACCOUNT */}
           <p style={{ textAlign: "center", fontSize: 13, color: C.inkSoft, marginTop: 24 }}>
             New here?{" "}
             <span onClick={() => navigate("/create-account")}
@@ -143,11 +135,10 @@ export default function Login() {
 }
 
 const labelStyle = {
-  display: "block", fontSize: 12, color: C.inkSoft, fontWeight: 600,
+  display: "block", fontSize: 12, color: "#A1A1AA", fontWeight: 600,
   letterSpacing: "0.4px", marginTop: 22, marginBottom: 8, fontFamily: "Space Grotesk, sans-serif",
 };
 const inputStyle = {
   width: "100%", padding: "15px 16px", borderRadius: 13, background: "#141417",
-  border: `1.3px solid ${C.line2}`, color: C.ink, fontSize: 15, outline: "none",
-  fontFamily: "inherit",
+  border: `1.3px solid #323239`, color: "#F4F4F5", fontSize: 15, outline: "none", fontFamily: "inherit",
 };
