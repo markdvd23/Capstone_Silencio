@@ -1,14 +1,18 @@
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { T } from "../theme/tokens";
+import { session } from "../lib/api";
 
-const NAV = [
-  { to: "/overview", id: "overview", label: "Overview" },
-  { to: "/floor-map", id: "floor", label: "Floor Map" },
-  { to: "/alerts", id: "alerts", label: "Alerts" },
-  { to: "/analytics", id: "analytics", label: "Analytics" },
-  { to: "/devices", id: "nodes", label: "Devices" },
-  { to: "/settings", id: "settings", label: "Settings" },
+const NAV_ALL = [
+  { to: "/overview",  id: "overview",  label: "Overview",  admin: false },
+  { to: "/floor-map", id: "floor",     label: "Floor Map", admin: false },
+  { to: "/alerts",    id: "alerts",    label: "Alerts",    admin: false },
+  { to: "/analytics", id: "analytics", label: "Analytics", admin: true  },
+  { to: "/devices",   id: "nodes",     label: "Devices",   admin: true  },
+  { to: "/settings",  id: "settings",  label: "Settings",  admin: true  },
+  { to: "/profile",   id: "profile",   label: "Profile",   admin: false },
 ];
+
+const ICON_PROFILE = "M16 14a4 4 0 10-8 0m4 4a8 8 0 018 8H4a8 8 0 018-8z";
 
 const ICON = {
   overview: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
@@ -19,8 +23,27 @@ const ICON = {
   settings: "M12 8a4 4 0 100 8 4 4 0 000-8z",
 };
 
+function initialsOf(name) {
+  if (!name) return "?";
+  const parts = name.trim().split(/\s+/);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
 export default function Sidebar({ activeAlerts = 2 }) {
   const loc = useLocation();
+  const navigate = useNavigate();
+  const user = session.user();
+
+  const displayName = user?.full_name || "Guest";
+  const displayRole = user?.role || "Staff";
+  const initials = initialsOf(displayName);
+
+  const handleLogout = () => {
+    session.clear();
+    navigate("/");
+  };
+
   return (
     <div style={{
       width: 236, background: T.bg2, borderRight: `1px solid ${T.line}`,
@@ -41,7 +64,7 @@ export default function Sidebar({ activeAlerts = 2 }) {
       </div>
 
       <nav style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-        {NAV.map((n) => {
+  {NAV_ALL.filter(n => !n.admin || displayRole === "Library Admin").map((n) => {
           const active = loc.pathname === n.to;
           return (
             <Link key={n.id} to={n.to} style={{
@@ -69,18 +92,29 @@ export default function Sidebar({ activeAlerts = 2 }) {
         })}
       </nav>
 
-      <div style={{ background: "#202024", borderRadius: 16, padding: "16px 18px", border: `1px solid ${T.line}` }}>
+      <div style={{ background: "#202024", borderRadius: 16, padding: "14px 16px", border: `1px solid ${T.line}` }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <div style={{
             width: 38, height: 38, borderRadius: 11, background: T.yellow,
             display: "flex", alignItems: "center", justifyContent: "center",
-            fontWeight: 800, color: T.bg, fontSize: 14,
-          }}>JN</div>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 600, fontSize: 13, color: T.ink }}>J. Nanoy</div>
-            <div style={{ fontSize: 11, color: T.yellow }}>Super Admin</div>
+            fontWeight: 800, color: T.bg, fontSize: 14, flexShrink: 0,
+          }}>{initials}</div>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontWeight: 600, fontSize: 13, color: T.ink,
+              whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{displayName}</div>
+            <div style={{ fontSize: 11, color: T.yellow }}>{displayRole}</div>
           </div>
         </div>
+        <button onClick={handleLogout} style={{
+          width: "100%", marginTop: 10, padding: "8px 10px", borderRadius: 9,
+          background: "transparent", color: T.inkSoft, border: `1px solid ${T.line2}`,
+          fontSize: 12, fontWeight: 600, cursor: "pointer",
+          transition: "background .15s ease, color .15s ease, border-color .15s ease",
+        }}
+          onMouseEnter={(e) => { e.currentTarget.style.background = "#1a1a1f"; e.currentTarget.style.color = T.red; e.currentTarget.style.borderColor = T.red; }}
+          onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = T.inkSoft; e.currentTarget.style.borderColor = T.line2; }}>
+          Sign out
+        </button>
       </div>
     </div>
   );

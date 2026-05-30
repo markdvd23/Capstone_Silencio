@@ -16,6 +16,11 @@ async function request(path, options = {}) {
 export const api = {
   signup: (body) => request("/api/signup", { method: "POST", body: JSON.stringify(body) }),
   login:  (body) => request("/api/login",  { method: "POST", body: JSON.stringify(body) }),
+  updateMe: (body) => request("/api/me", {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${session.token()}` },
+    body: JSON.stringify(body),
+  }),
 };
 
 // Token + user persistence in the browser
