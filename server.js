@@ -3,6 +3,8 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { db } from "./db.js";
 import { hashPassword, verifyPassword, signToken } from "./auth.js";
+import jwt from "jsonwebtoken";
+
 
 dotenv.config();
 const app = express();
@@ -69,6 +71,50 @@ app.post("/api/login", async (req, res) => {
     res.json({ ok: true, user, token });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Verify a JWT and return the user info inside, or throw if invalid.
+function requireAuth(req) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+  if (!token) throw new Error("No token provided");
+  return jwt.verify(token, process.env.JWT_SECRET);
+}
+
+// Update the logged-in user's name and (optionally) password.
+app.patch("/api/me", async (req, res) => {
+  try {
+    const claims = requireAuth(req);
+    const { full_name, password } = req.body;
+
+    if (full_name && full_name.length > 120) {
+      return res.status(400).json({ ok: false, error: "Name too long" });
+    }
+
+    // Build the SQL dynamically based on which fields were provided
+    const updates = [];
+    const values = [];
+    let i = 1;
+    if (full_name) { updates.push(`full_name = $${i++}`); values.push(full_name); }
+    if (password) {
+      const { hashPassword } = await import("./auth.js");
+      const hash = await hashPassword(password);
+      updates.push(`password_hash = $${i++}`); values.push(hash);
+    }
+    if (updates.length === 0) {
+      return res.status(400).json({ ok: false, error: "Nothing to update" });
+    }
+    values.push(claims.id);
+
+    const r = await db.query(
+      `UPDATE users SET ${updates.join(", ")} WHERE id = $${i}
+       RETURNING id, full_name, email, role`,
+      values
+    );
+    res.json({ ok: true, user: r.rows[0] });
+  } catch (e) {
+    res.status(401).json({ ok: false, error: e.message });
   }
 });
 
