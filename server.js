@@ -63,9 +63,12 @@ app.post("/api/login", async (req, res) => {
     }
     const row = r.rows[0];
     const valid = await verifyPassword(password, row.password_hash);
-    if (!valid) {
-      return res.status(401).json({ ok: false, error: "Invalid email or password" });
-    }
+if (!valid) {
+  return res.status(401).json({ ok: false, error: "Invalid email or password" });
+}
+if (row.is_active === false) {
+  return res.status(403).json({ ok: false, error: "This account has been disabled. Please contact your administrator." });
+}
     const user = { id: row.id, full_name: row.full_name, email: row.email, role: row.role };
     const token = signToken(user);
     res.json({ ok: true, user, token });
@@ -115,6 +118,107 @@ app.patch("/api/me", async (req, res) => {
     res.json({ ok: true, user: r.rows[0] });
   } catch (e) {
     res.status(401).json({ ok: false, error: e.message });
+  }
+});
+
+// ============ ADMIN-ONLY USER MANAGEMENT ============
+
+// Verify the caller is a Library Admin. Throws if not.
+function requireAdmin(req) {
+  const claims = requireAuth(req);
+  if (claims.role !== "Library Admin") {
+    const err = new Error("Forbidden: Library Admin only");
+    err.code = "FORBIDDEN";
+    throw err;
+  }
+  return claims;
+}
+
+// List all users
+app.get("/api/users", async (req, res) => {
+  try {
+    requireAdmin(req);
+    const r = await db.query(
+      `SELECT id, full_name, email, role, is_active, created_at
+       FROM users ORDER BY created_at DESC`
+    );
+    res.json({ ok: true, users: r.rows });
+  } catch (e) {
+    res.status(e.code === "FORBIDDEN" ? 403 : 401).json({ ok: false, error: e.message });
+  }
+});
+
+// Create a new user (admin-created, not self-signup)
+app.post("/api/users", async (req, res) => {
+  try {
+    requireAdmin(req);
+    const { full_name, email, password, role } = req.body;
+    if (!full_name || !email || !password) {
+      return res.status(400).json({ ok: false, error: "Missing required fields" });
+    }
+    const { hashPassword } = await import("./auth.js");
+    const password_hash = await hashPassword(password);
+    const safeRole = role === "Library Admin" ? "Library Admin" : "Staff";
+    const r = await db.query(
+      `INSERT INTO users (full_name, email, password_hash, role)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, full_name, email, role, is_active, created_at`,
+      [full_name, email, password_hash, safeRole]
+    );
+    res.json({ ok: true, user: r.rows[0] });
+  } catch (e) {
+    if (e.code === "23505") {
+      return res.status(409).json({ ok: false, error: "An account with this email already exists" });
+    }
+    res.status(e.code === "FORBIDDEN" ? 403 : 401).json({ ok: false, error: e.message });
+  }
+});
+
+// Update a user's role
+// Update a user's role
+app.patch("/api/users/:id/role", async (req, res) => {
+  try {
+    const admin = requireAdmin(req);
+    const { role } = req.body;
+    const targetId = parseInt(req.params.id);
+    if (admin.id === targetId) {
+      return res.status(400).json({ ok: false, error: "You cannot change your own role" });
+    }
+    const safeRole = role === "Library Admin" ? "Library Admin" : "Staff";
+    const r = await db.query(
+      `UPDATE users SET role = $1 WHERE id = $2
+       RETURNING id, full_name, email, role, is_active`,
+      [safeRole, targetId]
+    );
+    if (r.rows.length === 0) {
+      return res.status(404).json({ ok: false, error: "User not found" });
+    }
+    res.json({ ok: true, user: r.rows[0] });
+  } catch (e) {
+    res.status(e.code === "FORBIDDEN" ? 403 : 401).json({ ok: false, error: e.message });
+  }
+});
+
+// Enable / disable a user
+app.patch("/api/users/:id/active", async (req, res) => {
+  try {
+    const admin = requireAdmin(req);
+    const { is_active } = req.body;
+    const targetId = parseInt(req.params.id);
+    if (admin.id === targetId) {
+      return res.status(400).json({ ok: false, error: "You cannot disable your own account" });
+    }
+    const r = await db.query(
+      `UPDATE users SET is_active = $1 WHERE id = $2
+       RETURNING id, full_name, email, role, is_active`,
+      [!!is_active, targetId]
+    );
+    if (r.rows.length === 0) {
+      return res.status(404).json({ ok: false, error: "User not found" });
+    }
+    res.json({ ok: true, user: r.rows[0] });
+  } catch (e) {
+    res.status(e.code === "FORBIDDEN" ? 403 : 401).json({ ok: false, error: e.message });
   }
 });
 
