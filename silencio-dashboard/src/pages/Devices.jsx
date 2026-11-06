@@ -1,10 +1,198 @@
-import { useState } from "react";
-import DashboardLayout, { Card, TopBar } from "../components/DashboardLayout";
-import { T, batteryColor } from "../theme/tokens";
-import { seedNodes, fmtTime } from "../data/mockData";
+import { useEffect, useMemo, useState } from "react";
+import DashboardLayout, { LiveStatus } from "../components/DashboardLayout";
+import BuildingSelector from "../components/BuildingSelector";
+import { useBuilding } from "../context/BuildingContext";
+import { T } from "../theme/tokens";
+import { fmtLastSeen } from "../lib/format";
+import ZoneCoordinators from "../components/ZoneCoordinators";
+import { api } from "../lib/api";
 
 export default function Devices() {
-  const [nodes] = useState(seedNodes);
+  const { building, buildings, loading: buildingsLoading } = useBuilding();
+  const [devices, setDevices] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [showAdd, setShowAdd] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [addError, setAddError] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [togglingId, setTogglingId] = useState(null);
+  const [newNodeId, setNewNodeId] = useState("");
+  const [newTable, setNewTable] = useState("T-01");
+  const [newZone, setNewZone] = useState("");
+  const [newDisabled, setNewDisabled] = useState(false);
+  const [newBuildingId, setNewBuildingId] = useState("");
+  const [newFloorId, setNewFloorId] = useState("");
+  const [newNotes, setNewNotes] = useState("");
+  const [floors, setFloors] = useState([]);
+  // The id the server would assign, shown while adding so it is visible before
+  // saving rather than appearing afterwards.
+  const [suggestedId, setSuggestedId] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const { devices: nextDevices } = await api.listDevices();
+        if (!alive) return;
+        setDevices(nextDevices);
+        setError("");
+      } catch (e) {
+        if (!alive) return;
+        setError(e.message);
+      } finally {
+        if (alive) setLoading(false);
+      }
+    })();
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    api.listFloors().then(({ floors: f }) => setFloors(f)).catch(() => {});
+  }, []);
+
+  // Ask the server what the next id would be for the chosen building, so the
+  // form shows the real value rather than guessing at one that might collide.
+  useEffect(() => {
+    if (!showAdd || editingId) return;
+    const b = newBuildingId || building?.id;
+    if (!b) return;
+    let alive = true;
+    api.nextNodeId(b)
+      .then(({ node_id }) => { if (alive) setSuggestedId(node_id); })
+      .catch(() => { if (alive) setSuggestedId(""); });
+    return () => { alive = false; };
+  }, [showAdd, editingId, newBuildingId, building?.id, devices.length]);
+
+  const visibleDevices = useMemo(
+    () => devices.filter((d) => d.building_id === building?.id),
+    [devices, building?.id]
+  );
+
+  const buildingFloors = useMemo(
+    () => floors.filter((f) => f.building_id === (newBuildingId || building?.id)),
+    [floors, newBuildingId, building?.id]
+  );
+
+  const resetForm = () => {
+    setNewNodeId("");
+    setNewTable("T-01");
+    setNewZone("");
+    setNewDisabled(false);
+    setNewBuildingId(building?.id || "B1");
+    setNewFloorId("");
+    setNewNotes("");
+  };
+
+  const refreshDashboard = () => {
+    window.dispatchEvent(new CustomEvent("silencio:dashboard-refresh"));
+  };
+
+  const openAdd = () => {
+    setEditingId(null);
+    resetForm();
+    setShowAdd(true);
+  };
+
+  const openEdit = (device) => {
+    setEditingId(device.id);
+    setNewNodeId(device.node_id || "");
+    setNewTable(device.table_name || "T-01");
+    setNewZone(device.zone || "");
+    setNewDisabled(device.disabled === true);
+    setNewBuildingId(device.building_id || building?.id || "B1");
+    setNewFloorId(device.floor_id ? String(device.floor_id) : "");
+    setNewNotes(device.notes || "");
+    setShowAdd(true);
+  };
+
+  const handleSaveDevice = async () => {
+    // node_id is no longer required when adding: the server assigns the next one
+    // in sequence for the building. It is still sent when editing, and when
+    // registering a unit that already has an id flashed into it.
+    if (!newTable.trim() || !newZone.trim() || (editingId && !newNodeId.trim())) {
+      setAddError("Table and zone are required.");
+      return;
+    }
+    setAddError("");
+    setAdding(true);
+    try {
+      const payload = {
+        table_name: newTable.trim(),
+        zone: newZone.trim(),
+        building_id: newBuildingId || building?.id || "B1",
+        disabled: !!newDisabled,
+        floor_id: newFloorId || null,
+        notes: newNotes.trim(),
+      };
+      if (newNodeId.trim()) payload.node_id = newNodeId.trim();
+
+      if (editingId) {
+        await api.updateDevice(editingId, payload);
+      } else {
+        await api.createDevice(payload);
+      }
+
+      const { devices: nextDevices } = await api.listDevices();
+      setDevices(nextDevices);
+      refreshDashboard();
+      window.dispatchEvent(new CustomEvent("silencio:admin-refresh"));
+      resetForm();
+      setEditingId(null);
+      setShowAdd(false);
+    } catch (e) {
+      setAddError(e.message);
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  // Toggles the administrative flag only. `online` is deliberately not sent:
+  // whether a node is reporting is a fact the hardware establishes, not a
+  // setting an admin can assert. Sending it here let the dashboard mark a dead
+  // sensor as online.
+  const handleToggleDisabled = async (device) => {
+    setTogglingId(device.id);
+    try {
+      await api.updateDevice(device.id, {
+        node_id: device.node_id,
+        table_name: device.table_name,
+        zone: device.zone,
+        building_id: device.building_id,
+        disabled: device.disabled !== true,
+      });
+      const { devices: nextDevices } = await api.listDevices();
+      setDevices(nextDevices);
+      refreshDashboard();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleDeleteDevice = async (device) => {
+    const confirmed = window.confirm(`Delete device ${device.node_id} (${device.table_name})? This cannot be undone.`);
+    if (!confirmed) return;
+    try {
+      await api.deleteDevice(device.id);
+      const { devices: nextDevices } = await api.listDevices();
+      setDevices(nextDevices);
+      refreshDashboard();
+      window.dispatchEvent(new CustomEvent("silencio:admin-refresh"));
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  if (loading || !building) {
+    return (
+      <DashboardLayout>
+        <div style={{ padding: 24, color: T.inkSoft }}>Loading devices…</div>
+        {error && <div style={{ padding: 24, color: T.red }}>{error}</div>}
+      </DashboardLayout>
+    );
+  }
 
   return (
     <DashboardLayout>
@@ -64,6 +252,24 @@ export default function Devices() {
                   drop-shadow(0 0 28px rgba(255, 212, 0, 0.3));
         }
         .dv-content { position: relative; z-index: 1; }
+
+        .dv-add-btn {
+          transition: transform .15s ease, box-shadow .2s ease, background .15s ease;
+        }
+        .dv-add-btn:hover {
+          transform: translateY(-1px);
+          box-shadow: 0 6px 22px rgba(255, 212, 0, .28);
+        }
+
+        .dv-add-panel {
+          animation: slideUp .18s ease both;
+        }
+        .dv-input:focus {
+          border-color: ${T.yellow};
+          box-shadow: 0 0 0 3px rgba(255, 212, 0, .15);
+          background: #17171B;
+          outline: none;
+        }
       `}</style>
 
       <div className="dv-wave-wrap">
@@ -75,77 +281,267 @@ export default function Devices() {
         </svg>
       </div>
 
-      <div className="dv-page dv-content">
-        <CustomTopBar online={nodes.filter(n => n.online).length} total={nodes.length} />
+      <div className="dv-page dv-content" key={building.id}>
+        <CustomTopBar
+          online={visibleDevices.filter(n => n.online).length}
+          total={visibleDevices.length}
+          buildingName={building.name}
+        />
+
+        {error && (
+          <div style={{
+            marginBottom: 14, padding: "10px 16px", borderRadius: 12,
+            border: "1px solid rgba(255, 77, 79, 0.45)", background: "rgba(255, 77, 79, 0.1)",
+            color: T.red, fontSize: 13, fontWeight: 600,
+            display: "flex", justifyContent: "space-between", alignItems: "center",
+          }}>
+            <span>{error}</span>
+            <button onClick={() => setError("")} style={{ background: "none", border: "none", color: T.red, cursor: "pointer", fontWeight: 800 }}>Ã—</button>
+          </div>
+        )}
+
+        <ZoneCoordinators buildingId={building.id} />
 
         <div className="dv-card" style={{
           background: T.card, borderRadius: 20, padding: 0,
           border: `1px solid ${T.line}`, overflow: "hidden"
         }}>
           <div style={{
-            display: "grid", gridTemplateColumns: "1fr 1fr 1.4fr 1.4fr 1fr 1fr",
+            display: "grid", gridTemplateColumns: "1fr 1fr 1.4fr 1.4fr 1fr 1fr auto",
             padding: "14px 22px", borderBottom: `1px solid ${T.line}`,
             fontSize: 11, color: T.inkFaint, fontWeight: 600, letterSpacing: "0.5px",
             background: T.bg2,
           }}>
-            <span>NODE</span><span>TABLE</span><span>ZONE</span><span>BATTERY</span><span>LAST SEEN</span><span>STATUS</span>
+            <span>NODE</span><span>TABLE</span><span>ZONE</span><span>READINGS</span><span>LAST SEEN</span><span>STATUS</span><span>ACTION</span>
           </div>
           <div className="dv-rows">
-            {nodes.map((n, i) => (
-              <div key={n.id} className="dv-row" style={{
-                display: "grid", gridTemplateColumns: "1fr 1fr 1.4fr 1.4fr 1fr 1fr",
-                padding: "15px 22px",
-                borderBottom: i < nodes.length - 1 ? `1px solid ${T.line}` : "none",
-                fontSize: 14, alignItems: "center",
+            {visibleDevices.length === 0 ? (
+              <div style={{
+                padding: 40, textAlign: "center", color: T.inkFaint, fontSize: 14,
               }}>
-                <span style={{ fontWeight: 600 }}>{n.id}</span>
-                <span>{n.table}</span>
-                <span style={{ color: T.inkSoft, fontSize: 13 }}>{n.zone}</span>
-                <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <span style={{ width: 62, height: 8, background: "#232328", borderRadius: 8, overflow: "hidden", display: "inline-block" }}>
-                    <span className="dv-bat-fill" style={{
-                      display: "block",
-                      width: (n.online ? n.battery : 0) + "%",
-                      height: "100%",
-                      background: batteryColor(n.battery),
-                      animationDelay: `${0.3 + i * 0.04}s`,
-                    }} />
-                  </span>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: n.online ? batteryColor(n.battery) : T.inkFaint }}>
-                    {n.online ? n.battery + "%" : "—"}
-                  </span>
-                </span>
-                <span style={{ color: T.inkSoft, fontSize: 13 }}>{n.online ? "just now" : "42 min ago"}</span>
-                <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 600, color: n.online ? T.green : T.inkFaint }}>
-                  <span className={`dv-status-dot ${n.online ? "online" : "offline"}`}
-                    style={{ width: 8, height: 8, borderRadius: "50%", background: n.online ? T.green : T.off, display: "inline-block" }} />
-                  {n.online ? "Online" : "Offline"}
-                </span>
+                No devices deployed in {building.name}
               </div>
-            ))}
+            ) : (
+              visibleDevices.map((n, i) => (
+                <div key={n.id} className="dv-row" style={{
+                  display: "grid", gridTemplateColumns: "1fr 1fr 1.4fr 1.4fr 1fr 1fr auto",
+                  padding: "15px 22px",
+                  borderBottom: i < visibleDevices.length - 1 ? `1px solid ${T.line}` : "none",
+                  fontSize: 14, alignItems: "center",
+                }}>
+                  <span style={{ fontWeight: 600 }}>
+                    {n.node_id}
+                    {n.created_by && (
+                      <span style={{ display: "block", fontSize: 11, color: T.inkFaint, fontWeight: 400, marginTop: 2 }}>
+                        by {n.created_by.split("@")[0]}
+                      </span>
+                    )}
+                  </span>
+                  <span>{n.table_name}</span>
+                  <span style={{ color: T.inkSoft, fontSize: 13 }}>
+                    {n.zone}
+                    <span style={{ display: "block", fontSize: 11, color: T.inkFaint, marginTop: 2 }}>
+                      {n.floor_name ? `${n.floor_name}` : "no floor assigned"}
+                    </span>
+                  </span>
+                  <span style={{ fontSize: 13, fontWeight: 600, color: n.readings > 0 ? T.ink : T.inkFaint }}>
+                    {n.readings > 0 ? Number(n.readings).toLocaleString() : "never reported"}
+                  </span>
+                  <span style={{ color: T.inkSoft, fontSize: 13 }}>{fmtLastSeen(n.last_seen)}</span>
+                  <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 600, color: n.disabled ? T.yellow : n.online ? T.green : T.inkFaint }}>
+                    <span className={`dv-status-dot ${n.disabled ? "offline" : n.online ? "online" : "offline"}`}
+                      style={{ width: 8, height: 8, borderRadius: "50%", background: n.disabled ? T.yellow : n.online ? T.green : T.off, display: "inline-block" }} />
+                    {n.disabled ? "Disabled" : n.online ? "Online" : "Offline"}
+                  </span>
+                  <div style={{ display: "flex", gap: 8, justifySelf: "end" }}>
+                    {/* Reflects the administrative flag only.
+                        It used to read `n.disabled || !n.online`, which merged
+                        two different things: "an admin switched this off" and
+                        "the hardware is not reporting right now". The click only
+                        ever toggled `disabled`, so on a device that was simply
+                        unplugged the button said "Turn on" and disabled it —
+                        the opposite of what it offered. Whether a node is
+                        actually reporting is shown in the status column and is
+                        not something this button can change. */}
+                    <button
+                      onClick={() => handleToggleDisabled(n)}
+                      disabled={togglingId === n.id}
+                      title={n.disabled
+                        ? "Include this table in monitoring again"
+                        : "Stop alerting on this table. It stays registered and keeps its history."}
+                      style={{
+                        padding: "6px 10px", borderRadius: 10,
+                        border: `1px solid ${n.disabled ? "rgba(38, 194, 129, 0.45)" : "rgba(255, 212, 0, 0.4)"}`,
+                        background: n.disabled ? "rgba(38, 194, 129, 0.12)" : "rgba(255, 212, 0, 0.1)",
+                        color: n.disabled ? T.green : T.yellow,
+                        cursor: togglingId === n.id ? "wait" : "pointer",
+                        opacity: togglingId === n.id ? 0.6 : 1,
+                        fontSize: 12, fontWeight: 700, minWidth: 66,
+                      }}>
+                      {togglingId === n.id ? "…" : n.disabled ? "Enable" : "Disable"}
+                    </button>
+                    <button onClick={() => openEdit(n)} style={{
+                      padding: "6px 10px", borderRadius: 10,
+                      border: `1px solid ${T.line}`, background: "transparent", color: T.inkSoft,
+                      cursor: "pointer", fontSize: 12, fontWeight: 700,
+                    }}>
+                      Edit
+                    </button>
+                    <button onClick={() => handleDeleteDevice(n)} style={{
+                      padding: "6px 10px", borderRadius: 10,
+                      border: `1px solid rgba(255, 77, 79, 0.4)`, background: "rgba(255, 77, 79, 0.12)", color: T.red,
+                      cursor: "pointer", fontSize: 12, fontWeight: 700,
+                    }}>
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </div>
+
+        {showAdd && (
+          <div className="dv-add-panel" style={{
+            position: "fixed",
+            left: 256,
+            bottom: 84,
+            width: 360,
+            background: T.card,
+            border: `1px solid ${T.line}`,
+            borderRadius: 16,
+            padding: 16,
+            boxShadow: "0 16px 32px rgba(0,0,0,.35)",
+            zIndex: 20,
+          }}>
+            <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 10 }}>{editingId ? "Edit device" : "Add device"}</div>
+            <div style={{ display: "grid", gap: 10 }}>
+              <div>
+                <label style={labelStyle}>
+                  NODE ID {!editingId && <span style={{ color: T.inkFaint, fontWeight: 500 }}>— assigned automatically</span>}
+                </label>
+                <input className="dv-input" value={newNodeId} onChange={(e) => setNewNodeId(e.target.value)}
+                  style={inputStyle}
+                  placeholder={editingId ? "ND-B8-03" : (suggestedId || "assigned on save")} />
+                {!editingId && (
+                  <div style={{ fontSize: 11, color: T.inkFaint, marginTop: 5, lineHeight: 1.45 }}>
+                    Leave blank to use <strong style={{ color: T.ink }}>{suggestedId || "the next id"}</strong>.
+                    Type one only when registering a unit already flashed with its own id —
+                    it must match the firmware exactly.
+                  </div>
+                )}
+              </div>
+              <div>
+                <label style={labelStyle}>TABLE</label>
+                <input className="dv-input" value={newTable} onChange={(e) => setNewTable(e.target.value)} style={inputStyle} placeholder="T-03" />
+              </div>
+              <div>
+                <label style={labelStyle}>ZONE</label>
+                <input className="dv-input" value={newZone} onChange={(e) => setNewZone(e.target.value)} style={inputStyle} placeholder="Silent Study" />
+              </div>
+              <div>
+                <label style={labelStyle}>ASSIGNED BUILDING</label>
+                <select className="dv-input" value={newBuildingId || building.id} onChange={(e) => { setNewBuildingId(e.target.value); setNewFloorId(""); }} style={inputStyle}>
+                  {(buildingsLoading ? [] : buildings).map((b) => (
+                    <option key={b.id} value={b.id}>{b.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label style={labelStyle}>FLOOR</label>
+                <select className="dv-input" value={newFloorId} onChange={(e) => setNewFloorId(e.target.value)} style={inputStyle}>
+                  <option value="">Not assigned</option>
+                  {buildingFloors.map((f) => (
+                    <option key={f.id} value={f.id}>{f.name} (level {f.level})</option>
+                  ))}
+                </select>
+                {buildingFloors.length === 0 && (
+                  <div style={{ fontSize: 11, color: T.inkFaint, marginTop: 5 }}>
+                    No floors defined for this building yet — add them on the Locations page.
+                  </div>
+                )}
+              </div>
+              <div>
+                <label style={labelStyle}>NOTES</label>
+                <input className="dv-input" value={newNotes} onChange={(e) => setNewNotes(e.target.value)}
+                  style={inputStyle} placeholder="e.g. under the table by the window" />
+              </div>
+              {/* There is no "Online" checkbox. Whether a node is reporting is
+                  something the hardware establishes by sending readings — it is
+                  not a property an administrator can assert. The form used to
+                  offer one, which let a dead sensor be marked online from the
+                  dashboard. */}
+              <label style={{ display: "flex", alignItems: "center", gap: 8, color: T.inkSoft, fontSize: 12 }}>
+                <input type="checkbox" checked={newDisabled} onChange={(e) => setNewDisabled(e.target.checked)} />
+                Disabled — stop alerting on this table (it stays registered and keeps its history)
+              </label>
+              {addError && <div style={{ color: T.red, fontSize: 13 }}>{addError}</div>}
+              <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+                <button onClick={() => { setShowAdd(false); setEditingId(null); setAddError(""); resetForm(); }} className="dv-add-btn" style={{ padding: "10px 14px", borderRadius: 12, border: `1px solid ${T.line2}`, background: "transparent", color: T.inkSoft, fontWeight: 700, cursor: "pointer" }}>Cancel</button>
+                <button onClick={handleSaveDevice} disabled={adding} className="dv-add-btn" style={{ padding: "10px 14px", borderRadius: 12, border: "none", background: T.yellow, color: T.bg, fontWeight: 800, cursor: adding ? "wait" : "pointer", opacity: adding ? 0.7 : 1 }}>{editingId ? "Update device" : "Save device"}</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <button
+          className="dv-add-btn"
+          onClick={() => {
+            if (showAdd) {
+              setShowAdd(false);
+              setEditingId(null);
+              setAddError("");
+              resetForm();
+            } else {
+              openAdd();
+            }
+          }}
+          style={{
+            position: "fixed",
+            left: 256,
+            bottom: 26,
+            zIndex: 20,
+            padding: "14px 18px",
+            borderRadius: 14,
+            border: "none",
+            background: T.yellow,
+            color: T.bg,
+            fontWeight: 800,
+            fontSize: 14,
+            cursor: "pointer",
+            boxShadow: "0 8px 22px rgba(255, 212, 0, .22)",
+          }}
+        >
+          {showAdd ? "Close" : "+ Add device"}
+        </button>
       </div>
     </DashboardLayout>
   );
 }
 
-function CustomTopBar({ online, total }) {
+const labelStyle = {
+  display: "block", fontSize: 11, color: "#A1A1AA", fontWeight: 600,
+  letterSpacing: "0.4px", marginBottom: 7, fontFamily: "Space Grotesk, sans-serif",
+};
+
+const inputStyle = {
+  width: "100%", padding: "10px 12px", borderRadius: 11, background: "#141417",
+  border: `1.3px solid #323239`, color: "#F4F4F5", fontSize: 14, outline: "none",
+  fontFamily: "inherit",
+};
+
+function CustomTopBar({ online, total, buildingName }) {
   return (
     <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 26 }}>
       <div>
         <h1 style={{ fontSize: 27, fontWeight: 700, letterSpacing: "-.5px", color: T.ink, fontFamily: "Space Grotesk, sans-serif" }}>Devices</h1>
         <p style={{ color: T.inkSoft, fontSize: 14, marginTop: 4 }}>
-          Sensor node health, battery, and connectivity · <span style={{ color: T.green, fontWeight: 600 }}>{online}</span> of {total} online
+          {buildingName} · <span style={{ color: T.green, fontWeight: 600 }}>{online}</span> of {total} online
         </p>
       </div>
-      <div style={{
-        display: "flex", alignItems: "center", gap: 8, background: T.card,
-        border: `1px solid ${T.line}`, borderRadius: 13, padding: "9px 14px",
-        fontSize: 12, color: T.inkSoft,
-      }}>
-        <span className="dv-dot" style={{ width: 8, height: 8, borderRadius: "50%", background: T.green, display: "inline-block" }} />
-        System Live · 02:14 PM
+      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <BuildingSelector />
+        <LiveStatus />
       </div>
     </div>
   );

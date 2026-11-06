@@ -1,17 +1,8 @@
-import { useState } from "react";
-import DashboardLayout, { Card, SectionTitle, TopBar } from "../components/DashboardLayout";
+import { useState, useEffect } from "react";
+import DashboardLayout, { SectionTitle, TopBar } from "../components/DashboardLayout";
+import EmailStatus from "../components/EmailStatus";
 import { T } from "../theme/tokens";
-
-const ROLES = [
-  ["Library Admin", "V. Ambong, J. Nanoy", "Configure thresholds, manage staff, view & export analytics, monitor devices."],
-  ["Staff", "L. Fernandez, M. Hernandez", "Monitor map, acknowledge alerts, manage own profile."],
-];
-const AUDIT = [
-  ["J. Nanoy", "Changed Silent Study threshold 45 → 43 dBA", "2h ago"],
-  ["V. Ambong", "Exported violation report (CSV)", "5h ago"],
-  ["J. Nanoy", "Added Staff user: M. Hernandez", "1d ago"],
-  ["V. Ambong", "Adjusted alert sensitivity to 600ms", "2d ago"],
-];
+import { api } from "../lib/api";
 
 function thresholdZone(t) {
   if (t <= 42) return { label: "Strict", color: T.green, desc: "Best for silent study zones (matches WHO guidelines)" };
@@ -23,12 +14,98 @@ export default function Settings() {
   const [threshold, setThreshold] = useState(43);
   const [sensitivity, setSensitivity] = useState(600);
   const [msg, setMsg] = useState("");
+  const [refreshNotice, setRefreshNotice] = useState("");
+  const [alerts, setAlerts] = useState([]);
+  const [alertsLoading, setAlertsLoading] = useState(false);
+  const [alertsError, setAlertsError] = useState("");
+  const [settingsLoading, setSettingsLoading] = useState(true);
+  const [settingsError, setSettingsError] = useState("");
+  const [roles, setRoles] = useState([]);
+  const [audit, setAudit] = useState([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadSettings = async () => {
+      setSettingsLoading(true);
+      setSettingsError("");
+      try {
+        const result = await api.getSettings();
+        if (cancelled) return;
+        setThreshold(result.settings.threshold ?? 43);
+        setSensitivity(result.settings.sensitivity ?? 600);
+        setRoles(result.settings.roles || []);
+        setAudit(result.settings.audit || []);
+      } catch (e) {
+        if (!cancelled) setSettingsError(e.message);
+      } finally {
+        if (!cancelled) setSettingsLoading(false);
+      }
+    };
+
+    const refreshListener = async () => {
+      try {
+        const result = await api.getSettings();
+        setAudit(result.settings.audit || []);
+        setRefreshNotice("Activity log refreshed from admin changes.");
+        setTimeout(() => setRefreshNotice(""), 3500);
+      } catch (e) {
+        console.warn("Failed to refresh settings audit", e);
+      }
+    };
+
+    const loadAlerts = async () => {
+      setAlertsLoading(true);
+      setAlertsError("");
+      try {
+        const result = await api.listSecurityAlerts();
+        if (!cancelled) setAlerts(result.alerts || []);
+      } catch (e) {
+        if (!cancelled) setAlertsError(e.message);
+      } finally {
+        if (!cancelled) setAlertsLoading(false);
+      }
+    };
+
+    loadSettings();
+    loadAlerts();
+    window.addEventListener("silencio:admin-refresh", refreshListener);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("silencio:admin-refresh", refreshListener);
+    };
+  }, []);
+
+  if (settingsLoading) {
+    return (
+      <DashboardLayout>
+        <div style={{ padding: 24, color: T.inkSoft }}>Loading settings…</div>
+        {settingsError && <div style={{ padding: 24, color: T.red }}>{settingsError}</div>}
+      </DashboardLayout>
+    );
+  }
 
   const zone = thresholdZone(threshold);
 
-  const handleSave = () => {
-    setMsg("Settings saved locally. (Persistence requires backend endpoint — to be added.)");
+  const handleSave = async () => {
+    try {
+      const result = await api.saveSettings({ threshold, sensitivity });
+      setThreshold(result.settings.threshold ?? threshold);
+      setSensitivity(result.settings.sensitivity ?? sensitivity);
+      setAudit(result.settings.audit || []);
+      setMsg("Settings saved securely to the backend.");
+    } catch (e) {
+      setMsg(e.message);
+    }
     setTimeout(() => setMsg(""), 4000);
+  };
+
+  const handleResolveAlert = async (id) => {
+    try {
+      await api.resolveSecurityAlert(id);
+      setAlerts((current) => current.map((alert) => (alert.id === id ? { ...alert, resolved_at: new Date().toISOString() } : alert)));
+    } catch (e) {
+      setAlertsError(e.message);
+    }
   };
 
   return (
@@ -132,7 +209,7 @@ export default function Settings() {
       </div>
 
       <div className="st-page st-content">
-        <CustomTopBar />
+        <TopBar title="Settings" subtitle="Thresholds, access control, and activity log" />
 
         <div className="st-stagger" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
           <div className="st-card" style={{
@@ -185,14 +262,22 @@ export default function Settings() {
                 {msg}
               </div>
             )}
+            {refreshNotice && (
+              <div style={{ marginTop: 14, padding: "10px 14px", borderRadius: 10, fontSize: 12,
+                background: "rgba(42, 160, 255, 0.1)", border: `1px solid rgba(42, 160, 255, 0.22)`, color: T.ink }}>
+                {refreshNotice}
+              </div>
+            )}
           </div>
+
+          <EmailStatus />
 
           <div className="st-card" style={{
             background: T.card, borderRadius: 20, padding: 22,
             border: `1px solid ${T.line}`
           }}>
             <SectionTitle>Role-based access</SectionTitle>
-            {ROLES.map(([role, who, perm]) => (
+            {roles.map(([role, who, perm]) => (
               <div key={role} style={{ background: "#1d1d22", borderRadius: 13, padding: "14px 16px", marginBottom: 12, border: `1px solid ${T.line}` }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span style={{ fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
@@ -213,8 +298,8 @@ export default function Settings() {
           }}>
             <SectionTitle right={<span style={{ fontSize: 12, color: T.inkFaint }}>last 4 actions</span>}>Admin activity log</SectionTitle>
             <div className="st-audit-list">
-              {AUDIT.map(([who, act, ago], i) => (
-                <div key={i} style={{ display: "flex", alignItems: "center", gap: 14, padding: "12px 0", borderBottom: i < AUDIT.length - 1 ? `1px solid ${T.line}` : "none" }}>
+              {audit.map(([who, act, details, when], i) => (
+                <div key={i} style={{ display: "flex", alignItems: "center", gap: 14, padding: "12px 0", borderBottom: i < audit.length - 1 ? `1px solid ${T.line}` : "none" }}>
                   <div className="st-audit-icon" style={{
                     width: 34, height: 34, borderRadius: 10, background: "#2a2510",
                     display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
@@ -224,11 +309,53 @@ export default function Settings() {
                       <circle cx="12" cy="12" r="9" /><path d="M12 8v4l3 2" />
                     </svg>
                   </div>
-                  <div style={{ flex: 1, fontSize: 13 }}><b>{who}</b> · {act}</div>
-                  <span style={{ fontSize: 12, color: T.inkFaint }}>{ago}</span>
+                  <div style={{ flex: 1, fontSize: 13 }}><b>{who}</b> · {details || act}</div>
+                  <span style={{ fontSize: 12, color: T.inkFaint }}>{when ? new Date(when).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : act}</span>
                 </div>
               ))}
             </div>
+          </div>
+
+          <div className="st-card" style={{
+            gridColumn: "1 / -1",
+            background: T.card, borderRadius: 20, padding: 22,
+            border: `1px solid ${T.line}`
+          }}>
+            <SectionTitle right={<span style={{ fontSize: 12, color: T.inkFaint }}>{alertsLoading ? "loading…" : `${alerts.length} alerts`}</span>}>Security alerts</SectionTitle>
+            {alertsError && <div style={{ color: T.red, fontSize: 13, marginBottom: 10 }}>{alertsError}</div>}
+            {alerts.length === 0 && !alertsLoading ? (
+              <div style={{ fontSize: 13, color: T.inkSoft }}>No active security alerts.</div>
+            ) : (
+              <div style={{ display: "grid", gap: 10 }}>
+                {alerts.map((alert) => (
+                  <div key={alert.id} style={{
+                    display: "flex", justifyContent: "space-between", gap: 12,
+                    padding: "12px 14px", borderRadius: 14, background: "#1d1d22",
+                    border: `1px solid ${T.line}`,
+                    opacity: alert.resolved_at ? 0.6 : 1,
+                  }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 14 }}>{alert.title}</div>
+                      <div style={{ fontSize: 12, color: T.inkSoft, marginTop: 4 }}>{alert.details}</div>
+                      <div style={{ fontSize: 11, color: T.inkFaint, marginTop: 4 }}>
+                        {alert.user_email || "Unknown user"} · {alert.ip_address || "unknown IP"}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 8 }}>
+                      <span style={{ fontSize: 11, padding: "4px 8px", borderRadius: 999, background: `${severityColor(alert.severity)}22`, color: severityColor(alert.severity), fontWeight: 700 }}>
+                        {alert.severity}
+                      </span>
+                      {!alert.resolved_at && (
+                        <button onClick={() => handleResolveAlert(alert.id)} style={{
+                          padding: "8px 10px", borderRadius: 10, border: "none", background: T.yellow,
+                          color: T.bg, fontWeight: 700, cursor: "pointer", fontSize: 12,
+                        }}>Resolve</button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -236,21 +363,8 @@ export default function Settings() {
   );
 }
 
-function CustomTopBar() {
-  return (
-    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 26 }}>
-      <div>
-        <h1 style={{ fontSize: 27, fontWeight: 700, letterSpacing: "-.5px", color: T.ink, fontFamily: "Space Grotesk, sans-serif" }}>Settings</h1>
-        <p style={{ color: T.inkSoft, fontSize: 14, marginTop: 4 }}>Thresholds, access control, and activity log</p>
-      </div>
-      <div style={{
-        display: "flex", alignItems: "center", gap: 8, background: T.card,
-        border: `1px solid ${T.line}`, borderRadius: 13, padding: "9px 14px",
-        fontSize: 12, color: T.inkSoft,
-      }}>
-        <span className="st-dot" style={{ width: 8, height: 8, borderRadius: "50%", background: T.green, display: "inline-block" }} />
-        System Live · 02:14 PM
-      </div>
-    </div>
-  );
+function severityColor(severity) {
+  if (severity === "high") return T.red;
+  if (severity === "medium") return T.amber;
+  return T.green;
 }

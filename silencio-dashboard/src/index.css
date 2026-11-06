@@ -3,12 +3,266 @@
 * { margin: 0; padding: 0; box-sizing: border-box; }
 html, body, #root { height: 100%; }
 body {
-  background: #0B0B0D;
+  min-height: 100%;
+  background:
+    radial-gradient(circle at 16% 10%, rgba(255, 212, 0, 0.16), transparent 22%),
+    radial-gradient(circle at 92% 18%, rgba(61, 220, 132, 0.10), transparent 20%),
+    radial-gradient(circle at 80% 80%, rgba(255, 77, 79, 0.08), transparent 18%),
+    #09090d;
   color: #F4F4F5;
   font-family: 'Plus Jakarta Sans', 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
 }
+button, input, textarea, select { font: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: 0.65; cursor: not-allowed; }
+input::placeholder, textarea::placeholder { color: rgba(244, 244, 245, 0.4); }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: #2a2a30; border-radius: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
-a { color: inherit; }
+a { color: inherit; text-decoration: none; }
+.card-surface {
+  background: rgba(23, 23, 27, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 24px;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.24);
+}
+.input-field {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 14px;
+  color: #F4F4F5;
+  padding: 14px 16px;
+  outline: none;
+  transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
+}
+.input-field:focus {
+  border-color: #ffd400;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 0 0 4px rgba(255, 212, 0, 0.12);
+}
+.button-primary {
+  width: 100%;
+  padding: 14px 18px;
+  border-radius: 14px;
+  background: #ffd400;
+  color: #0b0b0d;
+  border: none;
+  font-weight: 700;
+  letter-spacing: .01em;
+  transition: transform .15s ease, box-shadow .2s ease, opacity .2s ease;
+}
+.button-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 14px 24px rgba(255, 212, 0, 0.24);
+}
+.button-secondary {
+  width: 100%;
+  padding: 14px 18px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #F4F4F5;
+}
+.page-title {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+.page-subtitle {
+  color: rgba(244, 244, 245, 0.72);
+  font-size: 14px;
+  margin-top: 8px;
+}
+.badge-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  padding: 0 9px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.notice {
+  color: rgba(244, 244, 245, 0.72);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.form-label {
+  display: block;
+  font-size: 12px;
+  color: rgba(244, 244, 245, 0.7);
+  letter-spacing: .08em;
+  margin-bottom: 8px;
+  text-transform: uppercase;
+}
+.small-link {
+  color: #ffd400;
+  cursor: pointer;
+  font-weight: 600;
+}
+.small-link:hover { color: #ffe34d; }
+
+.auth-page {
+  display: flex;
+  min-height: 100vh;
+  align-items: stretch;
+  justify-content: center;
+  gap: 32px;
+  padding: 32px;
+}
+.auth-panel {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+  border-radius: 32px;
+  border: 1px solid rgba(255,255,255,0.08);
+}
+.auth-panel--brand {
+  background: rgba(15, 15, 18, 0.95);
+  padding: 56px 52px;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+  border-right: 1px solid rgba(255,255,255,0.08);
+}
+.auth-panel--form {
+  background: rgba(12, 12, 15, 0.96);
+  padding: 44px 42px;
+  max-width: 520px;
+  width: 100%;
+  margin: auto 0;
+}
+.auth-form-card {
+  width: 100%;
+  max-width: 460px;
+}
+.auth-panel--brand h1 {
+  font-size: clamp(2rem, 4.5vw, 3.25rem);
+}
+.auth-panel--brand p {
+  max-width: 100%;
+}
+.auth-panel--form .input-field,
+.auth-panel--form .button-primary,
+.auth-panel--form .small-link {
+  width: 100%;
+}
+.auth-panel--form .small-link { display: inline-flex; justify-content: center; }
+@media (max-width: 1080px) {
+  .auth-page {
+    flex-direction: column;
+    padding: 22px;
+    gap: 22px;
+  }
+  .auth-panel--brand,
+  .auth-panel--form {
+    border-right: none;
+    border-left: none;
+    border-radius: 28px;
+    padding: 36px 28px;
+  }
+  .auth-panel--brand {
+    order: 1;
+  }
+  .auth-panel--form {
+    order: 2;
+  }
+}
+@media (max-width: 720px) {
+  .auth-page { padding: 16px; gap: 18px; }
+  .auth-panel--brand,
+  .auth-panel--form { padding: 26px 20px; }
+  .auth-panel--brand h1 { font-size: 2.25rem; }
+  .auth-panel--form { max-width: 100%; }
+}
+.dashboard-shell {
+  display: flex;
+  min-height: 100vh;
+  background: #09090d;
+  color: #f4f4f5;
+  font-family: 'Plus Jakarta Sans', 'Segoe UI', sans-serif;
+}
+.dashboard-main {
+  flex: 1;
+  padding: 30px 36px;
+  max-width: 1480px;
+  width: 100%;
+}
+.sidebar-shell {
+  width: 248px;
+  min-width: 248px;
+  display: flex;
+  flex-direction: column;
+  padding: 24px 18px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  z-index: 10;
+  border-right: 1px solid rgba(255,255,255,0.08);
+  background: rgba(12, 12, 15, 0.95);
+}
+@media (max-width: 1080px) {
+  .dashboard-shell {
+    flex-direction: column;
+  }
+  .sidebar-shell {
+    width: 100%;
+    min-width: auto;
+    position: relative;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  .dashboard-main {
+    padding: 24px 20px;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Reduced motion.
+
+   The dashboard defines two dozen keyframe animations — alarm glows, alert and
+   status pulses, equaliser bars, entry transitions. Exactly one page honoured
+   the operating system's reduced-motion setting, so a user who had asked for
+   less movement, because of a vestibular disorder or migraine, still got every
+   pulse and glow.
+
+   This is deliberately a global, aggressive override placed last in the file:
+   the animations are declared across many component-scoped <style> blocks, and
+   chasing each one individually would guarantee the next one added is missed.
+
+   What it does NOT do is remove meaning. Status is carried by colour, label and
+   number as well as by motion — a violation tile is red and says so — so
+   stopping the pulse costs emphasis, not information. Keeping a hair of
+   duration rather than jumping to 0s means transitionend and animationend
+   listeners still fire, so nothing that waits on them can hang.
+   --------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* The marquee-style tickers translate continuously rather than pulsing, so a
+     cancelled animation would leave them parked mid-slide, showing half a row
+     of content. Put them back where they belong.
+
+     Matched on the suffix rather than listed by name: there are already five of
+     these (al-, an-, dv-, fm-, silencio-) and a named list would go stale the
+     first time a page adds its own. */
+  [class*="wave-track"],
+  [class*="ticker-track"] {
+    animation: none !important;
+    transform: none !important;
+  }
+}

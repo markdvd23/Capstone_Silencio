@@ -1,0 +1,973 @@
+// SILENCIO — zone coordinator (ESP32)
+//
+// Collects readings from up to four table nodes over ESP-NOW and forwards them
+// to the backend in one batched HTTP request. It has NO microphone: it never
+// listens to anything, it only relays.
+//
+// Why a coordinator at all: only this device needs campus Wi-Fi credentials.
+// Table nodes talk to it directly over ESP-NOW, so adding tables does not add
+// devices to the campus network.
+//
+// The speech classification runs on the SERVER, not here. That is deliberate —
+// improving the algorithm then needs a server restart rather than physically
+// reflashing every node mounted under a library table, and old recordings can
+// be re-scored with the new logic.
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include "secrets.h"
+
+// ---- Where the server lives ----
+//
+// The address used to be compiled in. The backend PC's DHCP lease moved three
+// times during development — once to a different subnet entirely — and each
+// move silently broke the uplink until someone reflashed. Resolve at runtime,
+// remember what worked, and let a human override it over serial.
+static Preferences prefs;
+
+// ---- Which network to join ----
+//
+// The coordinator knows several networks and joins the strongest one in range,
+// so carrying the kit from home to the library hotspot needs no serial command.
+// Storing a single network meant someone typed `wifi ...` at every move, and a
+// device mounted in a ceiling cannot be typed at.
+//
+// Two sources: the list compiled in from secrets.h, and up to MAX_SAVED more
+// added over serial and kept in flash. Saved entries win when an SSID appears in
+// both, since they are the more recent decision.
+struct KnownNet { const char* ssid; const char* pass; };
+#ifndef WIFI_NETWORKS
+#define WIFI_NETWORKS { { WIFI_SSID, WIFI_PASSWORD } }
+#endif
+static const KnownNet BUILTIN_NETS[] = WIFI_NETWORKS;
+static const uint8_t BUILTIN_COUNT = sizeof(BUILTIN_NETS) / sizeof(BUILTIN_NETS[0]);
+static const uint8_t MAX_SAVED = 4;
+
+// Held in RAM, written through to flash.
+//
+// Not read from flash on demand: knownPassword() is called once per network per
+// scan, and a getString on an empty slot both costs a flash read and prints an
+// NVS "NOT_FOUND" error. A single scan produced hundreds of those lines, hiding
+// the boot banner and the Wi-Fi result in the log — the very output someone
+// opens the console to read.
+static String savedSsids[MAX_SAVED];
+static String savedPasses[MAX_SAVED];
+
+static String savedSsid(uint8_t i) { return i < MAX_SAVED ? savedSsids[i] : String(); }
+static String savedPass(uint8_t i) { return i < MAX_SAVED ? savedPasses[i] : String(); }
+
+// Which slots flash actually holds, so empty ones are never asked for.
+static void loadSaved() {
+  uint8_t count = (uint8_t)prefs.getUInt("n", 0);
+  if (count > MAX_SAVED) count = MAX_SAVED;
+  for (uint8_t i = 0; i < MAX_SAVED; i++) {
+    if (i < count) {
+      char ks[4], kp[4];
+      snprintf(ks, sizeof(ks), "s%u", i);
+      snprintf(kp, sizeof(kp), "p%u", i);
+      savedSsids[i] = prefs.getString(ks, "");
+      savedPasses[i] = prefs.getString(kp, "");
+    } else {
+      savedSsids[i] = "";
+      savedPasses[i] = "";
+    }
+  }
+}
+
+static void writeSaved(const String* ssids, const String* passes) {
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < MAX_SAVED; i++) {
+    char ks[4], kp[4];
+    snprintf(ks, sizeof(ks), "s%u", i);
+    snprintf(kp, sizeof(kp), "p%u", i);
+    savedSsids[i] = ssids[i];
+    savedPasses[i] = passes[i];
+    if (ssids[i].length()) {
+      prefs.putString(ks, ssids[i]);
+      prefs.putString(kp, passes[i]);
+      count = i + 1;          // entries are packed from slot 0 up
+    } else {
+      prefs.remove(ks);
+      prefs.remove(kp);
+    }
+  }
+  prefs.putUInt("n", count);
+}
+
+// Newest first. Re-adding a known SSID updates its password and moves it to
+// the front; a fifth network pushes out the oldest.
+static void addSaved(const String& ssid, const String& pass) {
+  String ssids[MAX_SAVED], passes[MAX_SAVED];
+  ssids[0] = ssid;
+  passes[0] = pass;
+  uint8_t n = 1;
+  for (uint8_t i = 0; i < MAX_SAVED && n < MAX_SAVED; i++) {
+    String s = savedSsid(i);
+    if (!s.length() || s == ssid) continue;
+    ssids[n] = s;
+    passes[n] = savedPass(i);
+    n++;
+  }
+  writeSaved(ssids, passes);
+}
+
+static bool forgetSaved(const String& ssid) {
+  String ssids[MAX_SAVED], passes[MAX_SAVED];
+  uint8_t n = 0;
+  bool found = false;
+  for (uint8_t i = 0; i < MAX_SAVED; i++) {
+    String s = savedSsid(i);
+    if (!s.length()) continue;
+    if (s == ssid) { found = true; continue; }
+    ssids[n] = s;
+    passes[n] = savedPass(i);
+    n++;
+  }
+  writeSaved(ssids, passes);
+  return found;
+}
+
+// Firmware before the list stored one network under "ssid"/"pass". Fold it in
+// once, so updating does not lose a network someone set by hand.
+static void migrateSingleNetwork() {
+  String old = prefs.getString("ssid", "");
+  if (!old.length()) return;
+  addSaved(old, prefs.getString("pass", ""));
+  prefs.remove("ssid");
+  prefs.remove("pass");
+}
+
+static bool knownPassword(const String& ssid, String& pass) {
+  for (uint8_t i = 0; i < MAX_SAVED; i++) {
+    if (savedSsid(i) == ssid) { pass = savedPass(i); return true; }
+  }
+  for (uint8_t i = 0; i < BUILTIN_COUNT; i++) {
+    if (BUILTIN_NETS[i].ssid[0] && ssid == BUILTIN_NETS[i].ssid) {
+      pass = BUILTIN_NETS[i].pass;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The network being joined or last joined, for status lines.
+static String currentNetwork;
+
+// An open network takes no password at all. Passing an empty string rather than
+// nullptr makes the ESP32 attempt a WPA handshake that can never complete, so
+// the join fails on exactly the networks that should be easiest to join.
+static void joinNetwork(const String& ssid, const String& pass,
+                        int32_t channel = 0, const uint8_t* bssid = nullptr) {
+  currentNetwork = ssid;
+  WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : nullptr, channel, bssid);
+}
+
+// Scans, then joins the strongest network it knows. Blocks for the scan, about
+// two seconds, which only happens at boot and while Wi-Fi is down - when there
+// is nothing to forward anyway.
+//
+// If no known network is visible it still tries one, rotating through the list
+// on each attempt: a hidden network never shows in a scan, and a phone hotspot
+// can drop out of one scan and be back for the next.
+static void connectBestKnown() {
+  WiFi.disconnect();
+  int n = 0;
+  int best = -1;
+  int32_t bestRssi = -1000;
+  String bestPass;
+  // Twice if need be: a phone hotspot right next to a table node was missing
+  // from the first scan after boot and present in the next one.
+  for (uint8_t attempt = 0; attempt < 2 && best < 0; attempt++) {
+    if (attempt) WiFi.scanDelete();
+    n = WiFi.scanNetworks();
+    for (int i = 0; i < n; i++) {
+      String pass;
+      if (!knownPassword(WiFi.SSID(i), pass)) continue;
+      if (WiFi.RSSI(i) > bestRssi) {
+        best = i;
+        bestRssi = WiFi.RSSI(i);
+        bestPass = pass;
+      }
+    }
+  }
+
+  if (best >= 0) {
+    String ssid = WiFi.SSID(best);
+    int32_t channel = WiFi.channel(best);
+    WiFi.scanDelete();
+    Serial.printf("joining \"%s\" (%d dBm, channel %d)\n", ssid.c_str(), (int)bestRssi, (int)channel);
+    // Channel but NOT the BSSID from the scan. Pinning the BSSID left this
+    // coordinator scanning and "joining" the hotspot every 15 s forever without
+    // ever associating: a phone hotspot changes its BSSID between sessions, and
+    // a join pinned to the old one can never complete. The channel is worth
+    // keeping — it speeds the join and is what ESP-NOW inherits.
+    joinNetwork(ssid, bestPass, channel);
+    return;
+  }
+  WiFi.scanDelete();
+
+  static uint8_t blind = 0;
+  uint8_t total = MAX_SAVED + BUILTIN_COUNT;
+  for (uint8_t tries = 0; tries < total; tries++) {
+    uint8_t i = blind++ % total;
+    String ssid, pass;
+    if (i < MAX_SAVED) {
+      ssid = savedSsid(i);
+      pass = savedPass(i);
+    } else {
+      ssid = BUILTIN_NETS[i - MAX_SAVED].ssid;
+      pass = BUILTIN_NETS[i - MAX_SAVED].pass;
+    }
+    if (!ssid.length()) continue;
+    Serial.printf("no known network in range (%d seen); trying \"%s\" anyway\n", n, ssid.c_str());
+    joinNetwork(ssid, pass);
+    return;
+  }
+  Serial.println(F("No networks known. Add one with: wifi \"SSID\" password"));
+}
+
+static void printKnownNetworks() {
+  Serial.println(F("known networks (strongest in range is joined):"));
+  for (uint8_t i = 0; i < MAX_SAVED; i++) {
+    String s = savedSsid(i);
+    if (s.length()) Serial.printf("  %-32s saved on this device\n", s.c_str());
+  }
+  for (uint8_t i = 0; i < BUILTIN_COUNT; i++) {
+    if (BUILTIN_NETS[i].ssid[0]) Serial.printf("  %-32s built in\n", BUILTIN_NETS[i].ssid);
+  }
+}
+
+// Accepts:  wifi MySSID | wifi MySSID secret | wifi "Some SSID" [secret]
+// Quoting is not decoration here: campus SSIDs contain spaces.
+static bool parseCredentials(const String& arg, String& ssid, String& pass) {
+  int i = 0;
+  auto token = [&](String& out) -> bool {
+    while (i < (int)arg.length() && arg[i] == ' ') i++;
+    if (i >= (int)arg.length()) return false;
+    if (arg[i] == '"') {
+      int end = arg.indexOf('"', ++i);
+      if (end < 0) return false;
+      out = arg.substring(i, end);
+      i = end + 1;
+    } else {
+      int end = arg.indexOf(' ', i);
+      if (end < 0) end = arg.length();
+      out = arg.substring(i, end);
+      i = end;
+    }
+    return true;
+  };
+  if (!token(ssid) || !ssid.length()) return false;
+  pass = "";
+  token(pass);
+  return true;
+}
+static IPAddress serverIp;
+static bool serverIpKnown = false;
+// True when the address came from `host <ip>` rather than from discovery.
+static bool serverPinned = false;
+static uint32_t lastResolveAt = 0;
+static const uint32_t RESOLVE_RETRY_MS = 20000;
+
+// Two stored addresses, deliberately kept apart:
+//   "pin"  - typed by a person with `host <ip>`; a decision, kept through errors
+//   "host" - the last address that accepted a batch; a guess, tried after mDNS
+// They used to share one key, so every address that ever worked became a pin.
+// Carried to another network, the coordinator went on posting to the old one's
+// server and never asked for the name again, which is why each move needed a
+// `host` command.
+//
+// Neither is used on a network it cannot belong to: 192.168.0.100 means
+// nothing on a 172.20.10.x hotspot.
+static bool onOurSubnet(uint32_t raw) {
+  if (!raw) return false;
+  uint32_t mask = (uint32_t)WiFi.subnetMask();
+  uint32_t me = (uint32_t)WiFi.localIP();
+  return mask && (raw & mask) == (me & mask);
+}
+
+static void rememberWorkingHost(const IPAddress& ip) {
+  uint32_t raw = (uint32_t)ip;
+  if (!raw) return;
+  if (prefs.getUInt("host", 0) != raw) {
+    prefs.putUInt("host", raw);
+    Serial.printf("server address remembered: %s\n", ip.toString().c_str());
+  }
+}
+
+static bool resolveServer(bool force = false) {
+  if (serverIpKnown && !force) return true;
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (!force && lastResolveAt && (millis() - lastResolveAt) < RESOLVE_RETRY_MS) {
+    return serverIpKnown;
+  }
+  lastResolveAt = millis();
+
+  // MDNS.begin() runs once, in setup and on reconnect. An attempt to restart it
+  // here on every lookup — to shake off a stale interface binding after DHCP
+  // moved this board — made things worse: after MDNS.end() the querier stopped
+  // transmitting altogether. A packet log on the server showed zero queries
+  // arriving, where before there had been intermittent ones. Left alone.
+  // A pin on this network wins before mDNS is tried at all: a person chose it,
+  // and on a campus network, where the server sits on another subnet, the name
+  // lookup cannot succeed anyway.
+  uint32_t pin = prefs.getUInt("pin", 0);
+  if (onOurSubnet(pin)) {
+    serverIp = IPAddress(pin);
+    serverIpKnown = true;
+    serverPinned = true;
+    Serial.printf("using pinned server %s\n", serverIp.toString().c_str());
+    return true;
+  }
+  serverPinned = false;
+  if (pin && force) {
+    Serial.printf("pinned %s is not on this network - looking the server up instead\n",
+                  IPAddress(pin).toString().c_str());
+  }
+
+  IPAddress found = MDNS.queryHost(SERVER_HOST, 2500);
+  if ((uint32_t)found != 0) {
+    serverIp = found;
+    serverIpKnown = true;
+    Serial.printf("mDNS: %s.local -> %s\n", SERVER_HOST, serverIp.toString().c_str());
+    return true;
+  }
+
+  uint32_t remembered = prefs.getUInt("host", 0);
+  if (onOurSubnet(remembered)) {
+    serverIp = IPAddress(remembered);
+    serverIpKnown = true;
+    Serial.printf("mDNS failed; using last working %s\n", serverIp.toString().c_str());
+    return true;
+  }
+
+  IPAddress fallback;
+  if (fallback.fromString(API_HOST) && onOurSubnet((uint32_t)fallback)) {
+    serverIp = fallback;
+    serverIpKnown = true;
+    Serial.printf("mDNS failed; using built-in %s\n", serverIp.toString().c_str());
+    return true;
+  }
+
+  Serial.println(F("Cannot find the server. Is it running on this network? Or set one with: host <ip>"));
+  return false;
+}
+
+// A failed POST used to discard the server address unconditionally, which then
+// forced a fresh lookup on the next attempt - and MDNS.queryHost blocks for 2.5
+// seconds. On a campus network that is doubly wasteful: mDNS is link-local, so
+// a coordinator on 10.201.22.x can never resolve a server on 10.201.37.x, and
+// the lookup falls back to the very address it just threw away. Each failure
+// therefore cost 2.5 blocking seconds and changed nothing, starving the next
+// forward and causing the failure to repeat.
+//
+// An address a person typed with `host <ip>` is a decision, not a guess. Keep
+// it through transient errors; only a discovered address is worth re-checking.
+static void invalidateServer() {
+  if (serverPinned) return;
+  serverIpKnown = false;
+}
+
+static const uint8_t MAX_NODES = 4;
+static const uint16_t ENVELOPE_SLOTS = 50;
+static const uint32_t FORWARD_INTERVAL_MS = 2000;
+// A node that has said nothing for this long is dropped from the batch, so a
+// dead table stops being reported as if it were still sending.
+static const uint32_t NODE_STALE_MS = 15000;
+
+// Wire format shared with the table node. Packed so both sides agree on layout
+// regardless of compiler padding. 16 + 8 + 2 + 100 = 126 bytes, inside
+// ESP-NOW's 250-byte limit.
+typedef struct __attribute__((packed)) {
+  char     node_id[16];
+  char     table_name[8];
+  uint16_t raw_adc;
+  uint16_t envelope[ENVELOPE_SLOTS];
+} NoisePacket;
+
+// Broadcast back to the zone so nodes know the coordinator is alive. Nodes send
+// by broadcast (ESP8266 unicast to an ESP32 is not acknowledged — a known
+// interop quirk), so there is no delivery confirmation in that direction; this
+// heartbeat is what tells a node its uplink is working.
+//
+// It also carries the server address. The ESP8266's lwIP resolver does not
+// answer ".local" names — verified on core 3.1.2, where hostByName simply
+// fails — so a table node cannot do the mDNS lookup itself. This one can, and
+// it is already talking to every node in the zone three times a second, so it
+// passes the answer along. Nodes then reach the server directly, on their
+// fallback path, without any name resolution of their own.
+typedef struct __attribute__((packed)) {
+  uint32_t magic;
+  char     coordinator_id[16];
+  uint32_t server_ip;      // network order, 0 when the coordinator has not resolved yet
+} CoordHeartbeat;
+
+static const uint32_t HEARTBEAT_MAGIC = 0x534C434FUL;  // "SLCO"
+
+// Tells one table what its indicator should show. Broadcast back to the zone
+// after each batch, so the light on a table reflects a decision the server
+// made rather than a raw sound level the sensor measured locally.
+typedef struct __attribute__((packed)) {
+  uint32_t magic;
+  char     node_id[16];
+  uint8_t  led_state;   // see LedState below
+} LedCommand;
+
+static const uint32_t LED_MAGIC = 0x534C4544UL;  // "SLED"
+
+// Kept in sync with the strings the backend stores in devices.led_state.
+enum LedState : uint8_t {
+  LED_NORMAL = 0,
+  LED_WARNING = 1,
+  LED_VIOLATION = 2,
+  LED_ESCALATION = 3,
+  LED_SNOOZED = 4,
+};
+
+static uint8_t ledStateFromName(const String& name) {
+  if (name == "warning") return LED_WARNING;
+  if (name == "violation") return LED_VIOLATION;
+  if (name == "escalation") return LED_ESCALATION;
+  if (name == "snoozed") return LED_SNOOZED;
+  return LED_NORMAL;
+}
+static const uint32_t HEARTBEAT_INTERVAL_MS = 3000;
+static uint8_t broadcastMac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+static uint32_t lastHeartbeat = 0;
+
+struct Slot {
+  bool        used;
+  // A reading arrived and has not been accepted by the server yet. Without
+  // this the slot simply held the last packet, and every forward re-sent it:
+  // nodes broadcast about every 3 s while this forwards every 2 s, so the same
+  // measurement was recorded several times with different timestamps. That is
+  // not just duplicate rows — sustained-exceedance confirmation counts
+  // consecutive readings over the threshold, so one loud moment repeated a few
+  // times looked like continuous noise and could raise a violation that never
+  // happened.
+  bool        pending;
+  uint32_t    receivedAt;
+  uint32_t    packets;
+  NoisePacket packet;
+};
+
+static Slot slots[MAX_NODES];
+static String cmdLine;
+// Every ESP-NOW frame accepted, including repeats the dedupe discards. Compared
+// against a node's own broadcast count, the gap is the packet loss on the link —
+// which is not otherwise observable, because a broadcast is unacknowledged.
+static uint32_t espnowReceived = 0;
+static uint32_t espnowDuplicates = 0;
+static uint32_t lastForward = 0;
+static uint32_t forwardsOk = 0;
+static uint32_t forwardsFailed = 0;
+
+// Called from the ESP-NOW driver task. Keep it short: copy and return, do all
+// real work in loop().
+//
+// Signature note: ESP32 Arduino core 3.x changed this to take an
+// esp_now_recv_info_t*. This project builds against core 2.x, which passes the
+// sender MAC directly. If you upgrade the platform and this stops compiling,
+// that is why.
+static void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
+  (void)mac;
+  if (len != (int)sizeof(NoisePacket)) {
+    Serial.printf("ESP-NOW: ignoring %d byte packet (expected %u)\n", len, (unsigned)sizeof(NoisePacket));
+    return;
+  }
+
+  espnowReceived++;
+
+  NoisePacket pkt;
+  memcpy(&pkt, data, sizeof(pkt));
+  pkt.node_id[sizeof(pkt.node_id) - 1] = '\0';
+  pkt.table_name[sizeof(pkt.table_name) - 1] = '\0';
+
+  // One slot per node: a newer reading replaces the pending one rather than
+  // queueing, so a slow uplink cannot make us forward stale data.
+  int free_slot = -1;
+  for (int i = 0; i < MAX_NODES; i++) {
+    if (slots[i].used && strcmp(slots[i].packet.node_id, pkt.node_id) == 0) {
+      // Ignore a repeat of the packet already held. ESP-NOW broadcasts are not
+      // acknowledged, so the radio retransmits, and the same frame reaches us
+      // more than once — every measurement was being stored twice, seconds
+      // apart, as though the room had produced the identical reading twice in
+      // a row. Comparing the payload is enough: a real second reading differs
+      // in at least one envelope slot, because a live microphone never repeats
+      // 50 samples exactly.
+      if (memcmp(&slots[i].packet.raw_adc, &pkt.raw_adc,
+                 sizeof(pkt.raw_adc) + sizeof(pkt.envelope)) == 0) {
+        espnowDuplicates++;
+        slots[i].receivedAt = millis();   // still proof the node is alive
+        return;
+      }
+      slots[i].packet = pkt;
+      slots[i].receivedAt = millis();
+      slots[i].pending = true;
+      slots[i].packets++;
+      return;
+    }
+    if (!slots[i].used && free_slot < 0) free_slot = i;
+  }
+
+  if (free_slot < 0) {
+    Serial.printf("ESP-NOW: no free slot for %s (max %u nodes)\n", pkt.node_id, MAX_NODES);
+    return;
+  }
+  slots[free_slot].used = true;
+  slots[free_slot].packet = pkt;
+  slots[free_slot].receivedAt = millis();
+  slots[free_slot].pending = true;
+  slots[free_slot].packets = 1;
+  Serial.printf("ESP-NOW: new node %s (%s) in slot %d\n", pkt.node_id, pkt.table_name, free_slot);
+}
+
+static void relayLedStates(const String& reply);
+
+static String envelopeJson(const uint16_t* env) {
+  String out = "[";
+  for (uint16_t i = 0; i < ENVELOPE_SLOTS; i++) {
+    if (i) out += ',';
+    out += env[i];
+  }
+  out += ']';
+  return out;
+}
+
+static void forwardBatch() {
+  if (WiFi.status() != WL_CONNECTED) {
+    // Say it once, then stay quiet until something changes. Printing on every
+    // attempt buried the boot banner and the reason for the failure under tens
+    // of thousands of identical lines, which is how a wrong SSID went from a
+    // ten-second diagnosis to a long one.
+    static uint32_t lastComplaint = 0;
+    static bool complained = false;
+    uint32_t now = millis();
+    if (!complained || now - lastComplaint >= 30000) {
+      lastComplaint = now;
+      complained = true;
+      Serial.printf("Wi-Fi down — batch held (last network \"%s\"). Looking for a known network.\n",
+                    currentNetwork.c_str());
+    }
+    return;
+  }
+
+  uint32_t now = millis();
+  String readings = "[";
+  uint8_t count = 0;
+
+  // Which slots went into this batch, so they can be cleared once the server
+  // confirms it stored them.
+  int sent[MAX_NODES];
+  uint8_t sentCount = 0;
+
+  for (int i = 0; i < MAX_NODES; i++) {
+    if (!slots[i].used) continue;
+    if (now - slots[i].receivedAt > NODE_STALE_MS) {
+      Serial.printf("node %s stale — dropping from batch\n", slots[i].packet.node_id);
+      slots[i].used = false;
+      slots[i].pending = false;
+      continue;
+    }
+    // Already delivered; wait for the node to send something new rather than
+    // reporting the same measurement again under a fresh timestamp.
+    if (!slots[i].pending) continue;
+    sent[sentCount++] = i;
+    if (count) readings += ',';
+    readings += String("{\"node_id\":\"") + slots[i].packet.node_id +
+                "\",\"table_name\":\"" + slots[i].packet.table_name +
+                "\",\"raw_adc\":" + slots[i].packet.raw_adc +
+                ",\"envelope\":" + envelopeJson(slots[i].packet.envelope) + "}";
+    count++;
+  }
+  readings += ']';
+
+  if (count == 0) return;
+  if (!resolveServer()) return;
+
+  // Static, not local: a fresh WiFiClient per call meant a complete TCP
+  // handshake every two seconds. On a quiet home network that is invisible; on
+  // a campus channel running at 76% utilisation most handshakes simply died,
+  // and the POST came back -1 (connection failed) four times out of five. The
+  // payload was never the problem - setting one up was. Keeping the socket
+  // alive between forwards removes that per-batch handshake entirely.
+  static WiFiClient client;
+  static HTTPClient http;
+  String url = String("http://") + serverIp.toString() + ":" + String(API_PORT) + "/api/noise/readings/batch";
+  if (!http.begin(client, url)) {
+    Serial.println(F("HTTP begin failed"));
+    return;
+  }
+  http.setReuse(true);
+  // Generous enough to ride out a congested channel without stacking up behind
+  // the next forward, which comes around every FORWARD_INTERVAL_MS.
+  http.setConnectTimeout(4000);
+  http.setTimeout(4000);
+  http.addHeader(F("Content-Type"), F("application/json"));
+  if (sizeof(INGEST_API_KEY) > 1) {
+    http.addHeader(F("x-api-key"), INGEST_API_KEY);
+  }
+
+  String body = String("{\"coordinator_id\":\"") + COORDINATOR_ID +
+                "\",\"building_id\":\"" + BUILDING_ID +
+                "\",\"zone\":\"" + ZONE_NAME +
+                "\",\"readings\":" + readings + "}";
+
+  int code = http.POST(body);
+  String reply = (code == 200) ? http.getString() : String();
+  http.end();
+
+  if (code == 200) {
+    forwardsOk++;
+    rememberWorkingHost(serverIp);
+    // Cleared only now. If the POST failed the readings stay pending and go out
+    // with the next attempt, so a brief network drop delays data rather than
+    // losing it.
+    for (uint8_t s = 0; s < sentCount; s++) slots[sent[s]].pending = false;
+    Serial.printf("forwarded %u table(s) -> 200\n", count);
+    relayLedStates(reply);
+  } else {
+    forwardsFailed++;
+    Serial.printf("forward failed (%d) for %u table(s)\n", code, count);
+    // The server has most likely moved; look it up again rather than hammering
+    // an address that is no longer answering.
+    if (code < 0) invalidateServer();
+  }
+}
+
+// Broadcasts each table's indicator state back to the zone.
+//
+// Reads only the response's "led" array — a flat list of {"n":id,"s":state}
+// with no nesting — and ignores "results", which is rich diagnostic output
+// meant for humans. Scanning that instead would mean matching a node to a
+// field several objects deep, where one rejected table shifts the alignment
+// and a light ends up showing another table's verdict.
+static void relayLedStates(const String& reply) {
+  int arrayAt = reply.indexOf("\"led\":[");
+  if (arrayAt < 0) return;
+  arrayAt += 7;
+  int arrayEnd = reply.indexOf(']', arrayAt);
+  if (arrayEnd < 0) return;
+
+  int pos = arrayAt;
+  while (pos < arrayEnd) {
+    int nAt = reply.indexOf("\"n\":\"", pos);
+    if (nAt < 0 || nAt >= arrayEnd) break;
+    nAt += 5;
+    int nEnd = reply.indexOf('"', nAt);
+    if (nEnd < 0 || nEnd > arrayEnd) break;
+
+    int sAt = reply.indexOf("\"s\":\"", nEnd);
+    if (sAt < 0 || sAt >= arrayEnd) break;
+    sAt += 5;
+    int sEnd = reply.indexOf('"', sAt);
+    if (sEnd < 0 || sEnd > arrayEnd) break;
+
+    String nodeId = reply.substring(nAt, nEnd);
+    String state = reply.substring(sAt, sEnd);
+
+    LedCommand cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.magic = LED_MAGIC;
+    strncpy(cmd.node_id, nodeId.c_str(), sizeof(cmd.node_id) - 1);
+    cmd.led_state = ledStateFromName(state);
+    esp_now_send(broadcastMac, (uint8_t*)&cmd, sizeof(cmd));
+
+    Serial.printf("  led %s -> %s\n", nodeId.c_str(), state.c_str());
+    pos = sEnd;
+  }
+}
+
+static void printStatus() {
+  Serial.println(F("--- coordinator status ---"));
+  Serial.printf("id=%s building=%s zone=%s\n", COORDINATOR_ID, BUILDING_ID, ZONE_NAME);
+  Serial.printf("wifi=%s ip=%s channel=%d\n",
+                WiFi.status() == WL_CONNECTED ? "connected" : "down",
+                WiFi.localIP().toString().c_str(), WiFi.channel());
+  Serial.print(F("MAC (give this to the table nodes): "));
+  Serial.println(WiFi.macAddress());
+  Serial.printf("forwards ok=%lu failed=%lu\n",
+                (unsigned long)forwardsOk, (unsigned long)forwardsFailed);
+  // Compare "frames heard" against a node's own "readings broadcast" (its
+  // `espnow` command) to see how much of the link is being lost.
+  Serial.printf("esp-now frames heard=%lu  of those repeats=%lu\n",
+                (unsigned long)espnowReceived, (unsigned long)espnowDuplicates);
+
+  uint8_t active = 0;
+  for (int i = 0; i < MAX_NODES; i++) {
+    if (!slots[i].used) continue;
+    active++;
+    Serial.printf("  slot %d: %-14s table=%-6s raw=%u packets=%lu last=%lums ago\n",
+                  i, slots[i].packet.node_id, slots[i].packet.table_name,
+                  slots[i].packet.raw_adc, (unsigned long)slots[i].packets,
+                  (unsigned long)(millis() - slots[i].receivedAt));
+  }
+  if (!active) {
+    Serial.println(F("  no nodes heard from yet."));
+    Serial.println(F("  Check the node has this MAC and is on the same channel."));
+  }
+}
+
+static void applyCommand(String raw) {
+  raw.trim();
+  if (!raw.length()) return;
+  // Commands are matched case-insensitively, but arguments are not folded:
+  // an SSID and a passphrase are case-sensitive, and lowercasing them here
+  // stored credentials ("ers" for a network called "Ers") that could never
+  // authenticate. Match on `line`, read arguments from `raw`.
+  String line = raw;
+  line.toLowerCase();
+
+  if (line == "help") {
+    Serial.println(F("commands: status | mac | channel | wifi | host | send"));
+  } else if (line == "status") {
+    printStatus();
+  } else if (line == "mac") {
+    Serial.print(F("coordinator MAC: "));
+    Serial.println(WiFi.macAddress());
+    Serial.println(F("Put this in the table node's secrets.h as COORDINATOR_MAC."));
+  } else if (line == "channel") {
+    Serial.printf("Wi-Fi channel: %d\n", WiFi.channel());
+    Serial.println(F("Table nodes must transmit ESP-NOW on this channel."));
+  } else if (line.startsWith("wifi")) {
+    String arg = raw.substring(4);   // raw, so the SSID keeps its capitals
+    arg.trim();
+    String argLower = arg;
+    argLower.toLowerCase();
+    if (!arg.length()) {
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("connected to \"%s\", IP=%s RSSI=%d dBm ch=%d\n",
+                      WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+                      WiFi.RSSI(), WiFi.channel());
+        Serial.println(F("Table nodes must send ESP-NOW on that channel."));
+      } else {
+        Serial.println(F("not connected"));
+      }
+      printKnownNetworks();
+      Serial.println(F("usage: wifi \"Some SSID\" [password] | wifi forget \"SSID\" | wifi clear"));
+    } else if (argLower == "clear") {
+      String none[MAX_SAVED], nopass[MAX_SAVED];
+      writeSaved(none, nopass);
+      Serial.println(F("saved networks cleared - built-in ones remain"));
+      connectBestKnown();
+    } else if (argLower.startsWith("forget")) {
+      String ssid, unused;
+      if (!parseCredentials(arg.substring(6), ssid, unused)) {
+        Serial.println(F("usage: wifi forget \"SSID\""));
+      } else if (forgetSaved(ssid)) {
+        Serial.printf("forgot \"%s\"\n", ssid.c_str());
+      } else {
+        Serial.printf("\"%s\" is not saved on this device (built-in networks cannot be forgotten)\n",
+                      ssid.c_str());
+      }
+    } else {
+      String ssid, pass;
+      if (!parseCredentials(arg, ssid, pass)) {
+        Serial.println(F("usage: wifi \"Some SSID\" [password]"));
+      } else {
+        addSaved(ssid, pass);
+        Serial.printf("saved \"%s\" (%s), joining it now...\n",
+                      ssid.c_str(), pass.length() ? "with password" : "open network");
+        WiFi.disconnect();
+        joinNetwork(ssid, pass);
+      }
+    }
+  } else if (line == "send") {
+    forwardBatch();
+  } else if (line.startsWith("host")) {
+    String arg = line.substring(4);
+    arg.trim();
+    if (!arg.length()) {
+      Serial.printf("looking for : %s.local\n", SERVER_HOST);
+      Serial.printf("using now   : %s\n",
+                    serverIpKnown ? serverIp.toString().c_str() : "(not resolved)");
+      uint32_t p = prefs.getUInt("pin", 0);
+      Serial.printf("pinned      : %s%s\n", p ? IPAddress(p).toString().c_str() : "(none)",
+                    p && !onOurSubnet(p) ? "  (not this network - ignored)" : "");
+      uint32_t r = prefs.getUInt("host", 0);
+      Serial.printf("last working: %s\n", r ? IPAddress(r).toString().c_str() : "(none)");
+      Serial.printf("built-in    : %s:%d\n", API_HOST, API_PORT);
+    } else if (arg == "auto") {
+      prefs.remove("pin");
+      prefs.remove("host");
+      serverIpKnown = false;
+      serverPinned = false;
+      Serial.println(F("cleared — will resolve by name again"));
+      resolveServer(true);
+    } else {
+      IPAddress manual;
+      if (manual.fromString(arg)) {
+        serverIp = manual;
+        serverIpKnown = true;
+        serverPinned = true;
+        prefs.putUInt("pin", (uint32_t)manual);
+        Serial.printf("server pinned to %s on this network (survives reboot; 'host auto' to undo)\n",
+                      manual.toString().c_str());
+      } else {
+        Serial.println(F("usage: host 192.168.1.50   |   host auto"));
+      }
+    }
+  } else {
+    Serial.println(F("unknown command, type help"));
+  }
+}
+
+static void handleSerial() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (cmdLine.length()) { applyCommand(cmdLine); cmdLine = ""; }
+    } else if (isprint((int)c) && cmdLine.length() < 64) {
+      cmdLine += c;
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  prefs.begin("silencio", false);
+  Serial.println();
+  Serial.println(F("SILENCIO zone coordinator"));
+  Serial.printf("id=%s building=%s zone=%s\n", COORDINATOR_ID, BUILDING_ID, ZONE_NAME);
+
+  // Station mode for both roles: ESP-NOW rides on the same radio as the Wi-Fi
+  // client, which is why the channel is dictated by the access point.
+  WiFi.mode(WIFI_STA);
+  // Modem sleep must be off. A station associated with an access point powers
+  // the radio down between beacons; ESP-NOW frames arriving in those gaps are
+  // never heard, so the sender gets no acknowledgement and every send "fails".
+  // This is the usual reason ESP-NOW appears broken alongside Wi-Fi.
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  loadSaved();
+  migrateSingleNetwork();
+  printKnownNetworks();
+  connectBestKnown();
+  Serial.print(F("Connecting to Wi-Fi"));
+  uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
+    delay(250);
+    Serial.print('.');
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("Wi-Fi OK, IP=%s channel=%d\n",
+                  WiFi.localIP().toString().c_str(), WiFi.channel());
+    if (MDNS.begin(COORDINATOR_ID)) {
+      Serial.printf("mDNS started, looking for %s.local\n", SERVER_HOST);
+    } else {
+      Serial.println(F("mDNS failed to start — falling back to stored/built-in address."));
+    }
+    resolveServer(true);
+  } else {
+    Serial.println(F("Wi-Fi failed — will keep retrying. ESP-NOW still active."));
+  }
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println(F("ESP-NOW init FAILED — restarting"));
+    delay(2000);
+    ESP.restart();
+  }
+  esp_now_register_recv_cb(onReceive);
+
+  // Needed before broadcasting the heartbeat.
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, broadcastMac, 6);
+  peer.channel = 0;      // follow the current channel
+  peer.encrypt = false;
+  if (esp_now_add_peer(&peer) != ESP_OK) {
+    Serial.println(F("ESP-NOW: could not add broadcast peer — heartbeat disabled"));
+  }
+
+  Serial.println(F("--------------------------------------------------"));
+  Serial.print(F("Coordinator MAC : "));
+  Serial.println(WiFi.macAddress());
+  Serial.printf("Wi-Fi channel   : %d\n", WiFi.channel());
+  Serial.println(F("Put that MAC in the table node's secrets.h, and make sure"));
+  Serial.println(F("the node transmits on the same channel."));
+  Serial.println(F("--------------------------------------------------"));
+  Serial.println(F("type help for commands"));
+}
+
+static void sendHeartbeat() {
+  CoordHeartbeat hb;
+  memset(&hb, 0, sizeof(hb));
+  hb.magic = HEARTBEAT_MAGIC;
+  strncpy(hb.coordinator_id, COORDINATOR_ID, sizeof(hb.coordinator_id) - 1);
+  // Share whatever address we resolved, so nodes can reach the server on their
+  // own if this coordinator later goes down.
+  hb.server_ip = serverIpKnown ? (uint32_t)serverIp : 0;
+  // Sent twice, for the same reason readings are sent three times: an
+  // unacknowledged broadcast on this link arrives roughly one time in five.
+  // A node that misses too many of these concludes the coordinator has died
+  // and starts posting readings directly as well, storing each one twice.
+  // Nodes ignore the repeat — a heartbeat only refreshes a timestamp.
+  esp_now_send(broadcastMac, (uint8_t*)&hb, sizeof(hb));
+  delay(20);
+  esp_now_send(broadcastMac, (uint8_t*)&hb, sizeof(hb));
+}
+
+// Setup says "will keep retrying" — this is what makes that true.
+//
+// It was not true before: setup() gave Wi-Fi 20 seconds and, if that failed,
+// dropped into the loop and never tried again. WiFi.setAutoReconnect only
+// re-establishes a connection that once existed, so a coordinator that boots
+// before the router is ready, or with a stale SSID, stays dead until somebody
+// notices and power-cycles it. That is a bad failure for a device mounted in a
+// ceiling, and a worse one during a demo.
+static void retryWifiIfDown() {
+  static uint32_t lastAttempt = 0;
+  static bool wasConnected = false;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wasConnected) {
+      wasConnected = true;
+      Serial.printf("Wi-Fi reconnected to \"%s\", IP=%s channel=%d\n",
+                    WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.channel());
+      // A new association may mean a new network, so re-resolve rather than
+      // trusting an address learned on the previous one.
+      MDNS.begin(COORDINATOR_ID);
+      resolveServer(true);
+    }
+    return;
+  }
+
+  uint32_t now = millis();
+  // Just dropped: give the driver's own auto-reconnect a turn first. It is
+  // quicker than a scan when the same network comes straight back.
+  if (wasConnected) {
+    wasConnected = false;
+    lastAttempt = now;
+    return;
+  }
+  if (lastAttempt && now - lastAttempt < 15000) return;
+  lastAttempt = now;
+  // Rescan rather than retrying the same network: if the kit has been carried
+  // somewhere else, the network that used to be here is not coming back.
+  connectBestKnown();
+}
+
+void loop() {
+  handleSerial();
+
+  uint32_t now = millis();
+
+  retryWifiIfDown();
+
+  if (now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+    lastHeartbeat = now;
+    sendHeartbeat();
+  }
+
+  if (now - lastForward >= FORWARD_INTERVAL_MS) {
+    lastForward = now;
+    forwardBatch();
+  }
+}

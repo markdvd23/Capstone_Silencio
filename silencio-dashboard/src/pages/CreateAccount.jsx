@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, session } from "../lib/api";
+import { api } from "../lib/api";
 import libraryBg from "../assets/library-create.jpg";
 import tipLogo from "../assets/tip-logo.jpg";
 
@@ -27,22 +27,33 @@ export default function CreateAccount() {
   const strengthColor = ["", C.red, C.amber, C.green][strength];
 
   const handleCreate = async () => {
-    if (!fullName || !email || !password || !confirm) {
+    const trimmedName = fullName.trim();
+    const normalizedEmail = email.trim().toLowerCase();
+    const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail);
+    const passwordValid = typeof password === "string" && password.length >= 10 && /[a-z]/.test(password) && /[A-Z]/.test(password) && /[0-9]/.test(password) && /[^A-Za-z0-9]/.test(password);
+
+    if (!trimmedName || !normalizedEmail || !password || !confirm) {
       setError("Please fill in all fields."); return;
+    }
+    if (!emailValid) {
+      setError("Please enter a valid email address."); return;
     }
     if (password !== confirm) {
       setError("Passwords do not match."); return;
+    }
+    if (!passwordValid) {
+      setError("Password must be at least 10 characters and include uppercase, lowercase, a number, and a symbol."); return;
     }
     if (!agree) {
       setError("Please agree to the acceptable-use policy."); return;
     }
     setError(""); setLoading(true);
     try {
-      const { user, token } = await api.signup({
-        full_name: fullName, email, password, role,
+      await api.signup({
+        full_name: trimmedName, email: normalizedEmail, password, role,
       });
-      session.save(user, token);
-      navigate("/overview");
+      window.dispatchEvent(new CustomEvent("silencio:notify", { detail: { message: "Account created successfully. Please log in.", type: "success" } }));
+      navigate("/");
     } catch (e) {
       setError(e.message);
     } finally {
@@ -135,12 +146,11 @@ export default function CreateAccount() {
         }
       `}</style>
 
-      <div className="silencio-page" style={{ display: "flex", minHeight: "100vh", background: C.bg, color: C.ink,
+      <div className="auth-page silencio-page" style={{ background: C.bg, color: C.ink,
         fontFamily: "Plus Jakarta Sans, Segoe UI, sans-serif" }}>
 
         {/* LEFT BRAND PANEL */}
-        <div style={{ position: "relative", overflow: "hidden", flex: 1, background: C.bg2, borderRight: `1px solid ${C.line}`,
-          padding: "64px 72px", display: "flex", flexDirection: "column" }}>
+        <div className="auth-panel auth-panel--brand" style={{ background: C.bg2, borderRight: `1px solid ${C.line}` }}>
 
           <div className="silencio-wave-wrap" style={{ bottom: 0, height: 70, opacity: .35 }}>
             <svg className="silencio-wave-track" viewBox="0 0 1200 60" preserveAspectRatio="none">
@@ -189,7 +199,7 @@ export default function CreateAccount() {
             </div>
 
             <div className="silencio-stagger" style={{ display: "flex", gap: 10 }}>
-              {[["8 Quiet", C.green], ["2 Moderate", C.amber], ["1 Violation", C.red]].map(([t, col]) => (
+              {[["8 Quiet", C.green], ["2 Moderate", C.amber], ["1 Alert", C.red]].map(([t, col]) => (
                 <span key={t} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 14px",
                   borderRadius: 17, background: "#1a1a1f", border: `1px solid ${C.line2}`, fontSize: 12, color: C.inkSoft }}>
                   <span className="silencio-eq" style={{ color: col }}>
@@ -203,60 +213,63 @@ export default function CreateAccount() {
         </div>
 
         {/* RIGHT FORM PANEL — with library photo behind */}
-        <div style={{ position: "relative", overflow: "hidden", flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 40 }}>
+        <div className="auth-panel auth-panel--form">
 
           <div className="silencio-photo-bg" />
           <div className="silencio-photo-tint" />
 
-          <div className="silencio-content" style={{ width: 380 }}>
+          <div className="silencio-content auth-form-card">
             <h2 style={{ fontSize: 30, fontWeight: 700, fontFamily: "Space Grotesk, sans-serif" }}>Create your account</h2>
             <p style={{ fontSize: 14, color: C.inkSoft, marginTop: 6 }}>Request librarian access to Silencio</p>
 
-            <label style={labelStyle}>FULL NAME</label>
-            <input className="silencio-input" value={fullName} onChange={(e) => setFullName(e.target.value)}
-              placeholder="Juan Dela Cruz" style={inputStyle} />
+            <label className="form-label">FULL NAME</label>
+            <input className="input-field" value={fullName} onChange={(e) => setFullName(e.target.value)}
+              placeholder="Juan Dela Cruz" />
 
-            <label style={labelStyle}>EMAIL ADDRESS</label>
-            <input className="silencio-input" type="email" value={email} onChange={(e) => setEmail(e.target.value)}
-              placeholder="librarian@tip.edu.ph" style={inputStyle} />
+            <label className="form-label">EMAIL ADDRESS</label>
+            <input className="input-field" type="email" value={email} onChange={(e) => setEmail(e.target.value)}
+              placeholder="librarian@tip.edu.ph" />
 
-            <label style={labelStyle}>ROLE</label>
-            <div style={{ display: "flex", background: "#141417", border: `1.3px solid ${C.line2}`,
-              borderRadius: 13, padding: 4, gap: 4 }}>
+            <label className="form-label">ROLE</label>
+            <div style={{ display: "flex", background: "#141417", border: `1px solid ${C.line2}`,
+              borderRadius: 14, padding: 4, gap: 4 }}>
               {["Library Admin", "Staff"].map((r) => (
                 <button key={r} onClick={() => setRole(r)} style={{
-                  flex: 1, padding: 11, borderRadius: 10, border: "none", cursor: "pointer",
-                  fontSize: 13, fontWeight: role === r ? 700 : 500,
+                  flex: 1, padding: 12, borderRadius: 12, border: "none", cursor: "pointer",
+                  fontSize: 14, fontWeight: role === r ? 700 : 500,
                   background: role === r ? C.yellow : "transparent",
                   color: role === r ? C.bg : C.inkSoft,
                   transition: "background .15s ease, color .15s ease" }}>{r}</button>
               ))}
             </div>
 
-            <label style={labelStyle}>PASSWORD</label>
+            <label className="form-label">PASSWORD</label>
             <div style={{ position: "relative" }}>
-              <input className="silencio-input" type={showPw ? "text" : "password"} value={password}
-                onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" style={inputStyle} />
-              <button className="silencio-link" onClick={() => setShowPw(!showPw)} style={{
-                position: "absolute", right: 14, top: 26, background: "none", border: "none",
-                color: C.inkFaint, cursor: "pointer", fontSize: 12 }}>
+              <input className="input-field" type={showPw ? "text" : "password"} value={password}
+                onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" />
+              <button className="small-link" onClick={() => setShowPw(!showPw)} style={{
+                position: "absolute", right: 14, top: 18, background: "none", border: "none",
+                cursor: "pointer", fontSize: 13, fontWeight: 700 }}>
                 {showPw ? "Hide" : "Show"}
               </button>
             </div>
 
-            <label style={labelStyle}>CONFIRM PASSWORD</label>
-            <input className="silencio-input" type={showPw ? "text" : "password"} value={confirm}
-              onChange={(e) => setConfirm(e.target.value)} placeholder="••••••••" style={inputStyle} />
+            <label className="form-label">CONFIRM PASSWORD</label>
+            <input className="input-field" type={showPw ? "text" : "password"} value={confirm}
+              onChange={(e) => setConfirm(e.target.value)} placeholder="••••••••" />
 
             {password && (
               <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
-                <div style={{ flex: 1, height: 5, background: "#232328", borderRadius: 5 }}>
-                  <div style={{ width: (strength / 3) * 100 + "%", height: "100%",
-                    background: strengthColor, borderRadius: 5, transition: "width .3s ease, background .3s ease" }} />
-                </div>
-                <span style={{ fontSize: 11, color: strengthColor, fontWeight: 600 }}>{strengthLabel}</span>
+              <div style={{ flex: 1, height: 5, background: "#232328", borderRadius: 5 }}>
+                <div style={{ width: (strength / 3) * 100 + "%", height: "100%",
+                  background: strengthColor, borderRadius: 5, transition: "width .3s ease, background .3s ease" }} />
               </div>
+              <span style={{ fontSize: 11, color: strengthColor, fontWeight: 600 }}>{strengthLabel}</span>
+            </div>
             )}
+            <div style={{ marginTop: 12, fontSize: 12, color: C.inkSoft, lineHeight: 1.5 }}>
+              Password must be at least 10 characters and include upper-case, lower-case, numbers, and symbols.
+            </div>
 
             <label style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 13,
               color: C.inkSoft, marginTop: 16, cursor: "pointer" }}>
@@ -267,9 +280,8 @@ export default function CreateAccount() {
 
             {error && <div className="silencio-error" style={{ color: C.red, fontSize: 13, marginTop: 14 }}>{error}</div>}
 
-            <button className="silencio-primary" onClick={handleCreate} disabled={loading} style={{
+            <button className="button-primary" onClick={handleCreate} disabled={loading} style={{
               width: "100%", marginTop: 20, padding: 15, borderRadius: 13, border: "none",
-              background: C.yellow, color: C.bg, fontWeight: 700, fontSize: 15,
               cursor: loading ? "wait" : "pointer", opacity: loading ? 0.7 : 1 }}>
               {loading ? "Creating account…" : "Create account  →"}
             </button>
@@ -303,12 +315,3 @@ function Wave({ color, thickness }) {
     />
   );
 }
-
-const labelStyle = {
-  display: "block", fontSize: 12, color: "#A1A1AA", fontWeight: 600,
-  letterSpacing: "0.4px", marginTop: 20, marginBottom: 8, fontFamily: "Space Grotesk, sans-serif",
-};
-const inputStyle = {
-  width: "100%", padding: "15px 16px", borderRadius: 13, background: "#141417",
-  border: `1.3px solid #323239`, color: "#F4F4F5", fontSize: 15, outline: "none", fontFamily: "inherit",
-};

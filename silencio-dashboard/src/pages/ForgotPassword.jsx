@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { api } from "../lib/api";
 import libraryBg from "../assets/library-forgot.jpg";
 import tipLogo from "../assets/tip-logo.jpg";
 
@@ -13,17 +14,24 @@ export default function ForgotPassword() {
   const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [sent, setSent] = useState(false);
+  const [fallbackUrl, setFallbackUrl] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
   const handleSend = async () => {
     if (!email) { setError("Please enter your email address."); return; }
-    setError(""); setLoading(true);
-    // No backend endpoint for reset yet — simulate success
-    setTimeout(() => {
-      setLoading(false);
+    setError(""); setFallbackUrl(null); setLoading(true);
+    try {
+      const result = await api.requestPasswordReset(email.trim().toLowerCase());
+      if (result?.fallback && result.resetUrl) {
+        setFallbackUrl(result.resetUrl);
+      }
       setSent(true);
-    }, 600);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -124,12 +132,11 @@ export default function ForgotPassword() {
         }
       `}</style>
 
-      <div style={{ display: "flex", minHeight: "100vh", background: C.bg, color: C.ink,
+      <div className="auth-page silencio-page" style={{ background: C.bg, color: C.ink,
         fontFamily: "Plus Jakarta Sans, Segoe UI, sans-serif" }}>
 
         {/* LEFT BRAND PANEL */}
-        <div style={{ position: "relative", overflow: "hidden", flex: 1, background: C.bg2, borderRight: `1px solid ${C.line}`,
-          padding: "64px 72px", display: "flex", flexDirection: "column" }}>
+        <div className="auth-panel auth-panel--brand" style={{ background: C.bg2, borderRight: `1px solid ${C.line}` }}>
 
           <div className="silencio-wave-wrap" style={{ bottom: 0, height: 70, opacity: .35 }}>
             <svg className="silencio-wave-track" viewBox="0 0 1200 60" preserveAspectRatio="none">
@@ -178,7 +185,7 @@ export default function ForgotPassword() {
             </div>
 
             <div className="silencio-stagger" style={{ display: "flex", gap: 10 }}>
-              {[["8 Quiet", C.green], ["2 Moderate", C.amber], ["1 Violation", C.red]].map(([t, col]) => (
+              {[["8 Quiet", C.green], ["2 Moderate", C.amber], ["1 Alert", C.red]].map(([t, col]) => (
                 <span key={t} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 14px",
                   borderRadius: 17, background: "#1a1a1f", border: `1px solid ${C.line2}`, fontSize: 12, color: C.inkSoft }}>
                   <span className="silencio-eq" style={{ color: col }}>
@@ -192,12 +199,12 @@ export default function ForgotPassword() {
         </div>
 
         {/* RIGHT FORM PANEL */}
-        <div style={{ position: "relative", overflow: "hidden", flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 40 }}>
+        <div className="auth-panel auth-panel--form">
 
           <div className="silencio-photo-bg" />
           <div className="silencio-photo-tint" />
 
-          <div className="silencio-content" style={{ width: 380 }}>
+          <div className="silencio-content auth-form-card">
             {/* lock icon with subtle glow */}
             <div className="silencio-lock" style={{ width: 60, height: 60, borderRadius: 16, background: "#2a2510",
               display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 26,
@@ -216,17 +223,15 @@ export default function ForgotPassword() {
                   Enter the email linked to your account and we'll send a secure reset link.
                 </p>
 
-                <label style={labelStyle}>EMAIL ADDRESS</label>
-                <input className="silencio-input" type="email" value={email}
+                <label className="form-label">EMAIL ADDRESS</label>
+                <input className="input-field" type="email" value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && !loading && handleSend()}
-                  placeholder="librarian@tip.edu.ph" style={inputStyle} />
+                  placeholder="librarian@tip.edu.ph" />
 
                 {error && <div className="silencio-error" style={{ color: C.red, fontSize: 13, marginTop: 14 }}>{error}</div>}
 
-                <button className="silencio-primary" onClick={handleSend} disabled={loading} style={{
-                  width: "100%", marginTop: 20, padding: 15, borderRadius: 13, border: "none",
-                  background: C.yellow, color: C.bg, fontWeight: 700, fontSize: 15,
+                <button className="button-primary" onClick={handleSend} disabled={loading} style={{
                   cursor: loading ? "wait" : "pointer", opacity: loading ? 0.7 : 1 }}>
                   {loading ? "Sending…" : "Send reset link  →"}
                 </button>
@@ -246,6 +251,15 @@ export default function ForgotPassword() {
                   </svg>
                   Reset link sent successfully
                 </div>
+                {fallbackUrl && (
+                  <div style={{ marginTop: 18, padding: "14px 16px", background: "rgba(255, 212, 0, .08)",
+                    border: `1px solid rgba(255, 212, 0, .25)`, borderRadius: 12, fontSize: 13, color: C.yellow,
+                    lineHeight: 1.5, wordBreak: "break-word" }}>
+                    <strong style={{ display: "block", marginBottom: 8 }}>No SMTP credentials configured.</strong>
+                    Use this reset link for development testing:
+                    <a href={fallbackUrl} target="_blank" rel="noreferrer" style={{ color: C.yellow, textDecoration: "underline", display: "block", marginTop: 6 }}>{fallbackUrl}</a>
+                  </div>
+                )}
               </div>
             )}
 
@@ -268,12 +282,3 @@ function Wave({ color, thickness }) {
     />
   );
 }
-
-const labelStyle = {
-  display: "block", fontSize: 12, color: "#A1A1AA", fontWeight: 600,
-  letterSpacing: "0.4px", marginTop: 22, marginBottom: 8, fontFamily: "Space Grotesk, sans-serif",
-};
-const inputStyle = {
-  width: "100%", padding: "15px 16px", borderRadius: 13, background: "#141417",
-  border: `1.3px solid #323239`, color: "#F4F4F5", fontSize: 15, outline: "none", fontFamily: "inherit",
-};

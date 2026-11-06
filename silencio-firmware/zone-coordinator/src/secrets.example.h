@@ -1,0 +1,29 @@
+﻿#pragma once
+
+// Copy this file to secrets.h and fill it in. secrets.h is gitignored.
+
+// The coordinator is the only device in the zone that needs campus Wi-Fi.
+#define WIFI_SSID       ""
+#define WIFI_PASSWORD   ""
+
+// Every network this device may join. At boot, and whenever Wi-Fi drops, it
+// scans and joins the strongest of these in range, so moving between networks
+// needs no serial command. Add more at runtime with: wifi "SSID" password
+// If omitted, WIFI_SSID / WIFI_PASSWORD above is the only built-in network.
+// #define WIFI_NETWORKS { { "HomeWiFi", "secret" }, { "PhoneHotspot", "secret" } }
+
+// Where the Silencio backend is reachable.
+// Resolved by mDNS at runtime; must match MDNS_HOSTNAME in the backend .env.
+#define SERVER_HOST     "silencio"
+
+// Only used if the name cannot be resolved and nothing is remembered.
+#define API_HOST        "192.168.1.103"
+#define API_PORT        4000
+
+// Must match INGEST_API_KEY in the backend .env. Leave empty if unset.
+#define INGEST_API_KEY  ""
+
+// Identity of this coordinator. One per zone.
+#define COORDINATOR_ID  "CO-B1-SILENT"
+#define BUILDING_ID     "B1"
+#define ZONE_NAME       "Silent Study"

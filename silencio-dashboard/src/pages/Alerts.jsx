@@ -1,20 +1,80 @@
-import { useState } from "react";
-import DashboardLayout, { Card, TopBar } from "../components/DashboardLayout";
+import { useEffect, useMemo, useState } from "react";
+import DashboardLayout, { LiveStatus } from "../components/DashboardLayout";
+import BuildingSelector from "../components/BuildingSelector";
+import ResolveAlertForm from "../components/ResolveAlertForm";
+import { useBuilding } from "../context/BuildingContext";
+import { useDashboardData } from "../context/DashboardDataContext.jsx";
 import { T } from "../theme/tokens";
-import { initialViolations, fmtTime, fmtDur } from "../data/mockData";
+import { fmtTime, fmtDur } from "../lib/format";
+import { api } from "../lib/api";
 
 export default function Alerts() {
-  const [violations, setViolations] = useState(initialViolations);
+  const { building } = useBuilding();
+  const { dataWithAck, loading, error, ackViolation } = useDashboardData();
   const [tab, setTab] = useState("active");
+  const [ackTarget, setAckTarget] = useState(null);
+  const [acking, setAcking] = useState(false);
+  const [ackError, setAckError] = useState("");
+  const [incidents, setIncidents] = useState([]);
 
-  const ack = (key) => setViolations((vs) => vs.map((v) => (v.key === key ? { ...v, ack: true } : v)));
+  // Manual incidents live outside the sensor pipeline, so they are fetched
+  // separately rather than riding along in the dashboard payload.
+  useEffect(() => {
+    if (!building?.id) return undefined;
+    let alive = true;
+    (async () => {
+      try {
+        const { incidents: rows } = await api.listIncidents(building.id);
+        if (alive) setIncidents(rows);
+      } catch {
+        // The alert tabs stay usable even if this fails.
+      }
+    })();
+    return () => { alive = false; };
+  }, [building?.id, tab]);
 
-  const active = violations.filter((v) => !v.ack);
-  const resolved = violations.filter((v) => v.ack);
-  const list = tab === "active" ? active : resolved;
+  const buildingViolations = useMemo(
+    () => (dataWithAck?.violations || []).filter((v) => v.building === building?.id),
+    [dataWithAck?.violations, building?.id]
+  );
+
+  const openNoteForm = (v) => {
+    setAckTarget(v.id);
+    setAckError("");
+  };
+
+  const confirmAcknowledge = async (v, outcome, note) => {
+    setAcking(true);
+    setAckError("");
+    try {
+      await api.acknowledgeViolation(v.id, outcome, note);
+      ackViolation(v.id);
+      window.dispatchEvent(new CustomEvent("silencio:dashboard-refresh"));
+      window.dispatchEvent(new CustomEvent("silencio:notify", { detail: { message: `Alert for ${v.table} marked handled.`, type: "success" } }));
+      setAckTarget(null);
+    } catch (e) {
+      setAckError(e.message);
+    } finally {
+      setAcking(false);
+    }
+  };
+
+  const active = buildingViolations.filter((v) => !v.ack);
+  const resolved = buildingViolations.filter((v) => v.ack);
+  const repeatOffenders = active.filter((v) => v.highPriority).length;
+  const list = tab === "active" ? active : tab === "resolved" ? resolved : [];
+
+  if (loading || !building || !dataWithAck) {
+    return (
+      <DashboardLayout>
+        <div style={{ padding: 24, color: T.inkSoft }}>Loading alerts…</div>
+        {error && <div style={{ padding: 24, color: T.red }}>{error}</div>}
+      </DashboardLayout>
+    );
+  }
 
   return (
-    <DashboardLayout activeAlerts={active.length}>
+    <DashboardLayout activeAlerts={active.length} repeatOffenders={repeatOffenders}>
       <style>{`
         @keyframes fadeOnly { from { opacity: 0; } to { opacity: 1; } }
         @keyframes scrollWave { from { transform: translateX(0); } to { transform: translateX(-50%); } }
@@ -85,11 +145,27 @@ export default function Alerts() {
       </div>
 
       <div className="al-page al-content">
-        <CustomTopBar />
+        <CustomTopBar buildingName={building.name} />
+
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginBottom: 16 }}>
+          <div style={{ fontSize: 13, color: T.inkSoft }}>Repeat offender alerts</div>
+          <div style={{
+            minWidth: 28, height: 28, borderRadius: 999, display: "inline-flex",
+            alignItems: "center", justifyContent: "center", padding: "0 10px",
+            background: repeatOffenders > 0 ? T.red : T.bg2,
+            color: repeatOffenders > 0 ? T.bg : T.inkSoft,
+            fontWeight: 700,
+            fontSize: 12,
+            border: `1px solid ${repeatOffenders > 0 ? T.red : T.line}`,
+          }}>
+            {repeatOffenders}
+          </div>
+        </div>
 
         {/* Tabs */}
         <div style={{ display: "flex", gap: 10, marginBottom: 18 }}>
-          {[["active", "Active", active.length], ["resolved", "Resolved", resolved.length]].map(([id, lbl, c]) => (
+          {[["active", "Active", active.length], ["resolved", "Resolved", resolved.length],
+            ["incidents", "Logged by staff", incidents.length]].map(([id, lbl, c]) => (
             <button key={id} onClick={() => setTab(id)} className="al-tab" style={{
               padding: "10px 18px", borderRadius: 12, fontSize: 14, fontWeight: 600, cursor: "pointer",
               background: tab === id ? T.yellow : T.card, color: tab === id ? T.bg : T.inkSoft,
@@ -98,17 +174,71 @@ export default function Alerts() {
           ))}
         </div>
 
-        <div className="al-list" key={tab} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {list.length === 0 && (
+        <div className="al-list" key={`${tab}-${building.id}`} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {/* Incidents staff typed in themselves — noise the sensors never saw. */}
+          {tab === "incidents" && (
+            incidents.length === 0 ? (
+              <div className="al-card" style={{
+                background: T.card, borderRadius: 20, padding: 40,
+                border: `1px solid ${T.line}`, textAlign: "center", color: T.inkFaint,
+              }}>
+                No incidents logged in {building.name} yet.
+                <div style={{ fontSize: 12, marginTop: 8 }}>
+                  Use “Log incident” on the Live Monitor to record noise the sensors didn’t catch.
+                </div>
+              </div>
+            ) : incidents.map((inc) => {
+              const sev = inc.severity === "high" ? T.red : inc.severity === "low" ? T.green : T.amber;
+              return (
+                <div key={inc.id} className="al-card" style={{
+                  background: T.card, borderRadius: 20, padding: 18,
+                  border: `1px solid ${T.line}`, borderLeft: `3px solid ${sev}`,
+                }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 11, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 700, fontSize: 16, fontFamily: "Space Grotesk", color: T.ink }}>
+                      {inc.location}
+                    </span>
+                    <span style={{
+                      background: "rgba(255,255,255,.05)", color: sev, fontSize: 11, fontWeight: 700,
+                      padding: "3px 10px", borderRadius: 999, textTransform: "capitalize",
+                    }}>{inc.severity}</span>
+                    <span style={{ fontSize: 12, color: T.inkSoft }}>
+                      {inc.source === "student_complaint" ? "Student complaint"
+                        : inc.source === "staff_observation" ? "Staff observation" : "Other"}
+                    </span>
+                    {!inc.nodeId && (
+                      <span style={{ fontSize: 11, color: T.inkFaint }}>· no sensor here</span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 13, color: T.inkSoft, marginTop: 9, lineHeight: 1.5 }}>
+                    {inc.description}
+                  </div>
+                  {inc.outcomeLabel && (
+                    <div style={{
+                      display: "inline-block", marginTop: 10, fontSize: 12, fontWeight: 600,
+                      color: T.green, background: "rgba(61, 220, 132, 0.10)",
+                      border: "1px solid rgba(61, 220, 132, 0.28)", borderRadius: 999, padding: "4px 11px",
+                    }}>{inc.outcomeLabel}</div>
+                  )}
+                  <div style={{ fontSize: 11, color: T.inkFaint, marginTop: 10 }}>
+                    {new Date(inc.at).toLocaleString()}{inc.reportedBy && ` · logged by ${inc.reportedBy}`}
+                  </div>
+                </div>
+              );
+            })
+          )}
+
+          {tab !== "incidents" && list.length === 0 && (
             <div className="al-card" style={{
               background: T.card, borderRadius: 20, padding: 40,
               border: `1px solid ${T.line}`, textAlign: "center", color: T.inkFaint
-            }}>No {tab} alerts 🎉</div>
+            }}>No {tab} alerts in {building.name} 🎉</div>
           )}
           {list.map((v) => (
             <div key={v.key} className="al-card" style={{
               background: T.card, borderRadius: 20, padding: 18,
-              border: `1px solid ${T.line}`
+              border: `1px solid ${v.highPriority ? T.red : T.line}`,
+              boxShadow: v.highPriority ? "0 0 0 1px rgba(255,77,79,0.08)" : undefined,
             }}>
               <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
                 <div className={`al-icon-circle ${v.ack ? "" : "al-icon-active"}`} style={{
@@ -125,14 +255,41 @@ export default function Alerts() {
                   <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 700, fontSize: 16, fontFamily: "Space Grotesk" }}>{v.table}</span>
                     <span style={{ fontSize: 13, color: T.inkSoft }}>{v.zone}</span>
+                    {v.highPriority && (
+                      <span style={{ background: "rgba(255,77,79,.12)", color: T.red, fontSize: 11, fontWeight: 700, padding: "4px 10px", borderRadius: 999 }}>
+                        Repeat offender · {v.escalationCount}
+                      </span>
+                    )}
                     <span style={{ background: T.redDim, color: T.red, fontSize: 12, fontWeight: 700, padding: "2px 9px", borderRadius: 8 }}>{v.dba} dBA</span>
                   </div>
                   <div style={{ fontSize: 12, color: T.inkFaint, marginTop: 4 }}>
                     {fmtTime(v.ago)} · sustained {fmtDur(v.dur)} · {v.node}
+                    {v.ack && v.handledBy && (
+                      <span style={{ color: T.green }}> · handled by {v.handledBy}</span>
+                    )}
                   </div>
+                  {v.ack && v.outcomeLabel && (
+                    <div style={{
+                      display: "inline-block", marginTop: 8, fontSize: 12, fontWeight: 600,
+                      color: T.green, background: "rgba(61, 220, 132, 0.10)",
+                      border: "1px solid rgba(61, 220, 132, 0.28)",
+                      borderRadius: 999, padding: "4px 11px",
+                    }}>
+                      {v.outcomeLabel}
+                    </div>
+                  )}
+                  {v.ack && v.note && (
+                    <div style={{
+                      marginTop: 8, fontSize: 12, color: T.inkSoft,
+                      background: "rgba(61, 220, 132, 0.07)", border: "1px solid rgba(61, 220, 132, 0.25)",
+                      borderRadius: 10, padding: "7px 11px",
+                    }}>
+                      “{v.note}”
+                    </div>
+                  )}
                 </div>
                 {!v.ack ? (
-                  <button className="al-ack-btn" onClick={() => ack(v.key)} style={{
+                  <button className="al-ack-btn" onClick={() => openNoteForm(v)} style={{
                     padding: "10px 18px", borderRadius: 12, background: T.yellow,
                     color: T.bg, fontWeight: 700, fontSize: 13, border: "none", cursor: "pointer", flexShrink: 0,
                   }}>Acknowledge</button>
@@ -146,6 +303,14 @@ export default function Alerts() {
                   </span>
                 )}
               </div>
+              {ackTarget === v.id && !v.ack && (
+                <ResolveAlertForm
+                  busy={acking}
+                  error={ackError}
+                  onCancel={() => { setAckTarget(null); setAckError(""); }}
+                  onConfirm={(outcome, note) => confirmAcknowledge(v, outcome, note)}
+                />
+              )}
             </div>
           ))}
         </div>
@@ -154,20 +319,16 @@ export default function Alerts() {
   );
 }
 
-function CustomTopBar() {
+function CustomTopBar({ buildingName }) {
   return (
     <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 26 }}>
       <div>
         <h1 style={{ fontSize: 27, fontWeight: 700, letterSpacing: "-.5px", color: T.ink, fontFamily: "Space Grotesk, sans-serif" }}>Alerts</h1>
-        <p style={{ color: T.inkSoft, fontSize: 14, marginTop: 4 }}>Respond to noise violations and track resolution</p>
+        <p style={{ color: T.inkSoft, fontSize: 14, marginTop: 4 }}>Respond to noise alerts · {buildingName}</p>
       </div>
-      <div style={{
-        display: "flex", alignItems: "center", gap: 8, background: T.card,
-        border: `1px solid ${T.line}`, borderRadius: 13, padding: "9px 14px",
-        fontSize: 12, color: T.inkSoft,
-      }}>
-        <span className="al-dot" style={{ width: 8, height: 8, borderRadius: "50%", background: T.green, display: "inline-block" }} />
-        System Live · 02:14 PM
+      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <BuildingSelector />
+        <LiveStatus />
       </div>
     </div>
   );
