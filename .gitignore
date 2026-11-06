@@ -1,0 +1,47 @@
+# ---- Dependencies (reinstall with `npm install`) ----
+node_modules/
+
+# ---- Secrets: never commit. Copy the example file and fill it in. ----
+.env
+.env.*
+!.env.example
+**/secrets.h
+**/secrets.h.bak
+
+# ---- Database dumps: contain user emails, password hashes, sign-in records ----
+silencio-backend/backup/
+*.sql.gz
+# schema.sql is the empty schema and is kept
+*.dump
+
+# ---- Logs and runtime output ----
+*.log
+boot.err
+npm-debug.log*
+
+# ---- Build outputs ----
+.pio/
+build/
+dist/
+dist-ssr/
+
+# ---- Old copies of source files ----
+*.bak
+*.pre-rgb
+
+# ---- Group reports (not part of the codebase) ----
+GroupNo8_MemberAccomplishmentReport*.docx
+
+# ---- Stray root-level install (the dashboard has its own package.json) ----
+/package.json
+/package-lock.json
+
+# ---- OS and editor files ----
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+.idea/
+*.code-workspace
+**/.vscode/*
+!**/.vscode/extensions.json
