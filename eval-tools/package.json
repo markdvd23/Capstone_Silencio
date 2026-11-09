@@ -1,0 +1,13 @@
+{
+  "name": "silencio-eval-tools",
+  "private": true,
+  "description": "Generators for the Capstone 2 evaluation form (.docx) and the Google Forms Apps Script",
+  "scripts": {
+    "docx": "node build.js out/Capstone2_SurveyEvaluationForm_Silencio.docx",
+    "gs": "node gen_gs.js out/Silencio_GoogleForms.gs",
+    "all": "npm run docx && npm run gs"
+  },
+  "dependencies": {
+    "docx": "^9.0.0"
+  }
+}
