@@ -38,10 +38,10 @@ Capstone_Silencio2/                       (session root, not a repo)
 │   ├── eval-tools/                       Capstone 2 survey generators: build.js holds the statement data and
 │   │                                     builds the .docx; gen_gs.js builds the Google Forms script; output → out/ (ignored)
 │   ├── docs/HANDOFF.md                   current status and next steps
+│   ├── docs/Evaluation_Form_Statements_DRAFT.md   the 87 form statements in readable form
 │   ├── README.md  SETUP.md  DEMO-RUNBOOK.md
 │   └── Start-Demo.bat → start-demo.ps1   one-click start of backend + dashboard + device check
 ├── Capstone2_SurveyEvaluationForm_Silencio.docx   generated evaluation forms (A staff, B IT pros, C students)
-├── Evaluation_Form_Statements_DRAFT.md            the 87 form statements in readable form
 └── Silencio_GoogleForms.gs                        generated Apps Script: 3 Google Forms + response Sheet
 ```
 

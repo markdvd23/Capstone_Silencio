@@ -46,7 +46,7 @@ this was written.
   dividers, Form A (library staff, 23 statements), Form B (IT professionals, 52), Form C
   (students, 12), and Results & Graphs tables (Likert interpretation, frequency
   distribution, ISO summary with a mean column per group).
-- `..\Evaluation_Form_Statements_DRAFT.md`: all form statements in readable form.
+- `docs/Evaluation_Form_Statements_DRAFT.md`: all form statements in readable form.
   The data the generators actually use is in `eval-tools/build.js`.
 - `..\Silencio_GoogleForms.gs`: Apps Script that creates the three Google Forms plus a
   shared response Sheet (one tab per form, plus a "Links" tab). Syntax-checked and
@@ -167,8 +167,8 @@ npm run all       # → out/Capstone2_SurveyEvaluationForm_Silencio.docx and out
 
 `out/` is gitignored, so copy the results wherever you need them. The copies
 last handed out are in the folder above the repo (`Capstone_Silencio2\`).
-`Evaluation_Form_Statements_DRAFT.md` there is a readable copy of the
-statements, so keep it in step by hand. The .docx can't be written while it's
+`docs/Evaluation_Form_Statements_DRAFT.md` is a readable copy of the statements,
+so keep it in step with `build.js` by hand. The .docx can't be written while it's
 open in Word.
 
 **Create the Google Forms:** paste `Silencio_GoogleForms.gs` into script.google.com,
