@@ -45,8 +45,10 @@ Capstone_Silencio2/                       (session root, not a repo)
 └── Silencio_GoogleForms.gs                        generated Apps Script: 3 Google Forms + response Sheet
 ```
 
-The manuscript is **not** in the repo: `C:\Users\Mark David\Downloads\Capstone1_FinalManuscript_Updated_Nov6.docx`
-(see "Manuscript rules" below).
+The manuscript is **not** in the repo. Its master copy lives in **Google Drive**:
+edit it there, and treat local `.docx` copies (such as
+`Downloads\Capstone1_FinalManuscript_Updated_Nov6.docx`) as read-only (see
+"Manuscript rules" below).
 
 ## Architecture
 
@@ -200,8 +202,11 @@ Device serial commands (no reflash needed): `wifi "SSID" password`, `wifi clear`
   `device-status.mjs`, the coordinator's `forwarded N table(s) -> 200`, and the
   dashboard.
 
-## Manuscript rules (`Downloads\Capstone1_FinalManuscript_Updated_Nov6.docx`)
+## Manuscript rules
 
+- **Don't edit the manuscript `.docx` locally.** The master copy is in Google
+  Drive. Propose wording, or edit it there. The rules below apply only if the
+  team explicitly asks for an edit to a local copy.
 - **Never refresh the TOC or List of Tables in Word** (`Update()` or even
   `UpdatePageNumbers()`): Google Docs outline levels make it balloon from 35 to 77
   entries. Edit the static text directly. Its page numbers are already stale

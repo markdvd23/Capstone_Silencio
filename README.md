@@ -219,6 +219,79 @@ On Windows, double-click **`Start-Demo.bat`**. It starts the backend and
 dashboard (leaving any already-running copy alone), shows which devices are
 reporting, and opens the dashboard in the browser.
 
+## Working on this project with Claude Code
+
+For teammates setting up on their own laptop. `CLAUDE.md` gives Claude the
+project's context, and `docs/HANDOFF.md` says where the work stands.
+
+### First-time setup
+
+1. **Clone the repository**
+   ```
+   git clone https://github.com/markdvd23/Capstone_Silencio.git
+   cd Capstone_Silencio
+   ```
+2. **Get the secrets from Mark directly**, in person or by private message,
+   never through the repo, a group chat, or email to a shared list. They are
+   gitignored, so the clone does not have them:
+
+   | File | Where it goes | Needed for |
+   |---|---|---|
+   | `.env` | `silencio-backend/.env` | running the backend |
+   | `secrets.h` (table unit) | `silencio-firmware/table-unit/src/secrets.h` | flashing table units |
+   | `secrets.h` (coordinator) | `silencio-firmware/zone-coordinator/src/secrets.h` | flashing the coordinator |
+   | database dump (`silencio-YYYYMMDD.sql`) | `silencio-backend/backup/` | recorded readings, calibrations, training samples, accounts |
+
+   Also ask for the hotspot password, which you need to set the devices'
+   Wi-Fi over serial. Afterwards, edit `DATABASE_URL` in `.env` to use
+   *your* PostgreSQL password. Leave `INGEST_API_KEY` exactly as given.
+3. **Install the prerequisites and dependencies.** You need Node.js 18+,
+   PostgreSQL 18, and VS Code with PlatformIO if you will flash boards.
+   Restore the database as described in [SETUP.md](SETUP.md), then:
+   ```
+   cd silencio-backend   && npm install
+   cd ../silencio-dashboard && npm install
+   ```
+4. **Verify**, using the commands from [docs/HANDOFF.md](docs/HANDOFF.md):
+   ```
+   cd silencio-backend
+   node check-setup.mjs                 # config, API-key match, database
+   node server.js                       # in its own terminal
+   curl http://127.0.0.1:4000/api/health
+   node tools/device-status.mjs         # with the devices powered on
+   node tools/sensor-check.mjs
+   ```
+   Then open the dashboard (`npm run dev` in `silencio-dashboard`,
+   http://localhost:5173).
+
+### Every session
+
+1. Open Claude Code **in the `Capstone_Silencio` folder** (the slash commands
+   only load from there).
+2. Run `git pull` first. **`/start`** does this for you: it pulls, reads the
+   handoff, gives a 5-line summary with the top next step, and waits for your
+   go before changing anything.
+3. Work.
+4. Before leaving, run **`/end`**. It updates `docs/HANDOFF.md` with what was
+   done, what is still open and the next step, scans the staged files for
+   secrets, commits, pushes, and shows the commit hash.
+
+The commands live in `.claude/commands/start.md` and `.claude/commands/end.md`.
+
+### Rules
+
+- **Never commit secrets.** That means `.env`, `secrets.h`, database dumps,
+  passwords, API keys or real IP addresses. `.gitignore` covers the files,
+  and `/end` scans before committing. If you ever commit one by accident, tell
+  Mark at once: the key must be changed, because deleting the file does not
+  remove it from git history.
+- **Don't edit the manuscript `.docx` locally.** The master copy lives in
+  Google Drive; edit it there. A local copy is for reading only.
+- **Tell the other person before you work on the same file at the same
+  time**, especially `server.js`, `noisePipeline.js`, the firmware
+  `main.cpp` files and `docs/HANDOFF.md`. Pull before you start and push
+  when you stop.
+
 ## Team
 
 **Group No. 8, Technological Institute of the Philippines – Quezon City**
