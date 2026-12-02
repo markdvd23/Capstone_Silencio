@@ -107,79 +107,171 @@ a { color: inherit; text-decoration: none; }
 }
 .small-link:hover { color: #ffe34d; }
 
+/* ---- Auth pages (sign in, sign up, forgot / reset password) ----------------
+   One layout: components/AuthLayout.jsx. Colours mirror theme/tokens.js.
+   Spacing scale: 8 within a field (label -> input), 20 between fields,
+   32+ between groups. Radii: panel 28; anything nested inside a padded
+   container uses outer radius minus that padding. */
 .auth-page {
   display: flex;
   min-height: 100vh;
   align-items: stretch;
   justify-content: center;
-  gap: 32px;
-  padding: 32px;
+  gap: 24px;
+  padding: 24px;
+  background: #0B0B0D;
+  color: #F4F4F5;
 }
 .auth-panel {
   flex: 1;
   min-width: 0;
   position: relative;
   overflow: hidden;
-  border-radius: 32px;
-  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 28px;
+  border: 1px solid #26262C;
 }
 .auth-panel--brand {
-  background: rgba(15, 15, 18, 0.95);
-  padding: 56px 52px;
+  background: #141417;
+  padding: 48px;
   display: flex;
   flex-direction: column;
-  gap: 26px;
-  border-right: 1px solid rgba(255,255,255,0.08);
+  gap: 48px;
 }
 .auth-panel--form {
-  background: rgba(12, 12, 15, 0.96);
-  padding: 44px 42px;
+  background: #0B0B0D;
+  padding: 48px;
   max-width: 520px;
+  display: flex;
+  align-items: center;
+}
+.auth-brand { display: flex; align-items: center; gap: 14px; }
+.auth-brand__logo { width: 56px; height: 56px; border-radius: 12px; object-fit: contain; }
+.auth-brand__name { font-family: 'Space Grotesk', sans-serif; font-size: 22px; font-weight: 700; line-height: 1.2; }
+.auth-brand__place { font-size: 13px; color: #A1A1AA; }
+
+.auth-pitch { margin: auto 0; max-width: 560px; }
+.auth-pitch__headline {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: clamp(2.5rem, 4.6vw, 3.75rem);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.auth-pitch__list {
+  list-style: none;
+  margin-top: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.auth-pitch__list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  font-size: 15px;
+  line-height: 1.5;
+  color: #D4D4D8;
+}
+/* The icon box is 16 px but a cap-height line of 15 px text sits lower than its
+   geometric centre; nudging 3 px lines the tick up with the text by eye. */
+.auth-icon { flex: none; color: #FFD400; margin-top: 3px; }
+
+/* The library photo stays as context but is static, blurred and dark enough
+   that it never competes with the form. */
+.auth-photo {
+  position: absolute;
+  inset: -8px;
+  background-size: cover;
+  background-position: center;
+  filter: blur(3px) saturate(.8) brightness(.32);
+}
+.auth-form-card { position: relative; width: 100%; max-width: 400px; margin: 0 auto; }
+.auth-form-card__title {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+.auth-form-card__subtitle { font-size: 14px; color: #A1A1AA; margin-top: 8px; line-height: 1.5; text-wrap: pretty; }
+
+.auth-form-card .form-label { margin-top: 20px; color: #D4D4D8; }
+.auth-form-card .input-field {
+  background: rgba(11, 11, 13, .85);
+  border-color: rgba(255, 255, 255, .16);
+}
+.auth-form-card .input-field:focus { background: #0B0B0D; }
+.auth-hint { margin-top: 8px; font-size: 12px; color: #A1A1AA; line-height: 1.5; }
+.auth-error { margin-top: 16px; font-size: 13px; color: #FF4D4F; line-height: 1.5; }
+.auth-row {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-top: 16px; font-size: 13px; color: #A1A1AA;
+}
+.auth-check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.auth-check input { accent-color: #FFD400; width: 16px; height: 16px; flex: none; }
+
+/* The one thing on the page that should win the eye: full width, taller than
+   the inputs, the only solid yellow surface. Links around it stay quiet. */
+.auth-cta {
   width: 100%;
-  margin: auto 0;
+  margin-top: 28px;
+  min-height: 52px;
+  border: none;
+  border-radius: 14px;
+  background: #FFD400;
+  color: #0B0B0D;
+  font-size: 16px;
+  font-weight: 700;
+  transition: background .15s ease;
 }
-.auth-form-card {
-  width: 100%;
-  max-width: 460px;
+.auth-cta:hover:not(:disabled) { background: #F5C400; }
+.auth-cta:focus-visible { outline: 2px solid #FFD400; outline-offset: 3px; }
+.auth-cta:disabled { opacity: .7; cursor: wait; }
+
+.auth-link {
+  background: none; border: none; padding: 0;
+  color: #F4F4F5; font-weight: 600; cursor: pointer;
+  text-decoration: underline; text-decoration-color: rgba(244, 244, 245, .35);
+  text-underline-offset: 3px;
 }
-.auth-panel--brand h1 {
-  font-size: clamp(2rem, 4.5vw, 3.25rem);
+.auth-link:hover { text-decoration-color: #FFD400; }
+.auth-footer { margin-top: 24px; text-align: center; font-size: 13px; color: #A1A1AA; }
+
+.auth-field-wrap { position: relative; }
+.auth-field-wrap .input-field { padding-right: 64px; }
+.auth-reveal {
+  position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
+  background: none; border: none; padding: 4px;
+  color: #A1A1AA; font-size: 13px; font-weight: 600; cursor: pointer;
 }
-.auth-panel--brand p {
-  max-width: 100%;
+.auth-reveal:hover { color: #F4F4F5; }
+
+/* Segmented control: outer radius 14, padding 4, so each option is 14 - 4 = 10. */
+.auth-segment {
+  display: flex; gap: 4px; padding: 4px;
+  background: #141417; border: 1px solid #323239; border-radius: 14px;
 }
-.auth-panel--form .input-field,
-.auth-panel--form .button-primary,
-.auth-panel--form .small-link {
-  width: 100%;
+.auth-segment button {
+  flex: 1; min-height: 40px; border: none; border-radius: 10px;
+  background: transparent; color: #A1A1AA; font-size: 14px; font-weight: 600;
+  transition: background .15s ease, color .15s ease;
 }
-.auth-panel--form .small-link { display: inline-flex; justify-content: center; }
+.auth-segment button[aria-pressed="true"] { background: #F4F4F5; color: #0B0B0D; }
+
+.strength { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.strength__track { flex: 1; height: 4px; background: #26262C; border-radius: 4px; }
+.strength__bar { height: 100%; border-radius: 4px; transition: width .3s ease, background .3s ease; }
+.strength__label { font-size: 12px; font-weight: 600; min-width: 44px; text-align: right; }
+
 @media (max-width: 1080px) {
-  .auth-page {
-    flex-direction: column;
-    padding: 22px;
-    gap: 22px;
-  }
-  .auth-panel--brand,
-  .auth-panel--form {
-    border-right: none;
-    border-left: none;
-    border-radius: 28px;
-    padding: 36px 28px;
-  }
-  .auth-panel--brand {
-    order: 1;
-  }
-  .auth-panel--form {
-    order: 2;
-  }
+  .auth-page { flex-direction: column; padding: 16px; gap: 16px; }
+  .auth-panel--brand { padding: 32px 28px; gap: 28px; }
+  .auth-panel--form { max-width: none; padding: 36px 28px; }
+  .auth-pitch__headline { font-size: clamp(2rem, 7vw, 2.75rem); }
 }
 @media (max-width: 720px) {
-  .auth-page { padding: 16px; gap: 18px; }
-  .auth-panel--brand,
-  .auth-panel--form { padding: 26px 20px; }
-  .auth-panel--brand h1 { font-size: 2.25rem; }
-  .auth-panel--form { max-width: 100%; }
+  .auth-panel--brand .auth-pitch__list { display: none; }
 }
 .dashboard-shell {
   display: flex;
