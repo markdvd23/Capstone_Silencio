@@ -9,6 +9,7 @@ export default function Profile() {
   const [email, setEmail] = useState(user?.email || "");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
   const [msg, setMsg] = useState({ type: "", text: "" });
   const [saving, setSaving] = useState(false);
 
@@ -90,10 +91,17 @@ export default function Profile() {
     if (password && password !== confirm) {
       setMsg({ type: "err", text: "Passwords do not match." }); return;
     }
+    // The server refuses a password or email change without the current
+    // password, so ask for it here instead of round-tripping to an error.
+    const sensitive = Boolean(password) || normalizedEmail !== (user?.email || "").toLowerCase();
+    if (sensitive && !currentPassword) {
+      setMsg({ type: "err", text: "Enter your current password to change your password or email." }); return;
+    }
     setMsg({ type: "", text: "" }); setSaving(true);
     try {
       const body = { full_name: fullName, email: normalizedEmail };
       if (password) body.password = password;
+      if (sensitive) body.current_password = currentPassword;
       const { user: updated, token } = await api.updateMe(body);
       // Refresh the stored session and local profile state.
       session.save(updated, token || session.token());
@@ -102,7 +110,7 @@ export default function Profile() {
       setEmail(updated.email);
       setFullName(updated.full_name);
       setMsg({ type: "ok", text: "Profile updated successfully." });
-      setPassword(""); setConfirm("");
+      setPassword(""); setConfirm(""); setCurrentPassword("");
     } catch (e) {
       setMsg({ type: "err", text: e.message });
     } finally {
@@ -131,7 +139,11 @@ export default function Profile() {
 
           <label style={lbl}>CONFIRM NEW PASSWORD</label>
           <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)}
-            placeholder="••••••••" style={inp} />
+            placeholder="••••••••" style={inp} autoComplete="new-password" />
+
+          <label style={lbl}>CURRENT PASSWORD (needed to change password or email)</label>
+          <input type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)}
+            placeholder="••••••••" style={inp} autoComplete="current-password" />
 
           {msg.text && (
             <div style={{

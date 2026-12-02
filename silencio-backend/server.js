@@ -70,7 +70,34 @@ const CORS_ORIGINS = (process.env.CORS_ORIGINS || "")
   .map((s) => s.trim().replace(/\/+$/, ""))
   .filter(Boolean);
 app.use(cors(CORS_ORIGINS.length ? { origin: CORS_ORIGINS } : undefined));
-app.use(express.json());
+// Request bodies are small forms and device batches; cap them so one request
+// cannot make the server buffer megabytes.
+app.use(express.json({ limit: "200kb" }));
+app.disable("x-powered-by");
+
+// Production: never send internal error text to the browser. 58 routes reply
+// `error: e.message` on failure, which for a 500 can be a SQL error naming
+// tables and columns. In the cloud, 5xx bodies get a generic message and the
+// real one goes to the server log only; 4xx messages ("Invalid email address",
+// "Forbidden") are meant for the user and pass through unchanged.
+const IS_PRODUCTION = process.env.NODE_ENV === "production" || Boolean(process.env.RAILWAY_ENVIRONMENT_NAME);
+if (IS_PRODUCTION) {
+  app.use((req, res, next) => {
+    const json = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode >= 500 && body && typeof body === "object" && "error" in body) {
+        console.error(`[${res.statusCode}] ${req.method} ${req.path}: ${body.error}`);
+        body = { ...body, error: "Something went wrong on the server. Please try again." };
+      }
+      return json(body);
+    };
+    next();
+  });
+}
+
+// Rate limits for every /api route (rules in authRateLimitRules below; the
+// function is hoisted and the maps are only touched once requests arrive).
+app.use((req, res, next) => (req.path.startsWith("/api/") ? enforceRateLimit(req, res, next) : next()));
 
 // Origins the CSP lets a page served from here talk to. Built from the same
 // settings so it never pins localhost in the cloud.
@@ -89,10 +116,28 @@ app.use((req, res, next) => {
 });
 
 const authRateLimit = new Map();
+// Every endpoint that checks a password, a code or a token gets a tight
+// per-visitor limit, so none of them can be used to guess. Keyed by method and
+// path: GET /api/me is polled by the dashboard, PATCH /api/me checks a password.
+const FIFTEEN_MIN = 15 * 60 * 1000;
 const authRateLimitRules = {
-  "/api/signup": { maxRequests: 8, windowMs: 15 * 60 * 1000 },
-  "/api/login": { maxRequests: 8, windowMs: 15 * 60 * 1000 },
+  "POST /api/signup": { maxRequests: 8, windowMs: FIFTEEN_MIN },
+  "POST /api/login": { maxRequests: 8, windowMs: FIFTEEN_MIN },
+  "POST /api/password-reset/request": { maxRequests: 5, windowMs: FIFTEEN_MIN },
+  "POST /api/password-reset/confirm": { maxRequests: 10, windowMs: FIFTEEN_MIN },
+  "POST /api/mfa/enable": { maxRequests: 10, windowMs: FIFTEEN_MIN },
+  "POST /api/mfa/disable": { maxRequests: 10, windowMs: FIFTEEN_MIN },
+  "PATCH /api/me": { maxRequests: 10, windowMs: FIFTEEN_MIN },
+  // Everything else: generous enough for a dashboard polling every 2 s on
+  // several endpoints (~150/min), low enough to stop a flood from one visitor.
+  "*": { maxRequests: 900, windowMs: 60 * 1000 },
 };
+// Expired counters are dropped every minute so the maps cannot grow forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of authRateLimit) if (now > v.expires) authRateLimit.delete(k);
+  for (const [k, v] of passwordResetRateLimit) if (now > v.expires) passwordResetRateLimit.delete(k);
+}, 60 * 1000).unref();
 const passwordResetRateLimit = new Map();
 const passwordResetLimitRule = { maxRequests: 20, windowMs: 15 * 60 * 1000 };
 
@@ -103,13 +148,15 @@ function resetRateLimitKey(email) {
   return String(email).trim().toLowerCase();
 }
 function enforceRateLimit(req, res, next) {
-  const rule = authRateLimitRules[req.path];
-  if (!rule) {
-    return next();
-  }
+  const route = `${req.method} ${req.path}`;
+  const specific = authRateLimitRules[route];
+  const rule = specific || authRateLimitRules["*"];
+  // Devices authenticate with the ingest key and post on a fixed schedule;
+  // they are not visitors and must never be throttled into dropping readings.
+  if (!specific && req.path.startsWith("/api/noise/readings")) return next();
 
-  const ip = req.ip || req.connection.remoteAddress || "anonymous";
-  const key = rateLimitKey(ip, req.path);
+  const ip = req.ip || req.socket?.remoteAddress || "anonymous";
+  const key = rateLimitKey(ip, specific ? route : "*");
   const entry = authRateLimit.get(key) || { count: 0, expires: Date.now() + rule.windowMs };
 
   if (Date.now() > entry.expires) {
@@ -161,7 +208,10 @@ const INGEST_API_KEY = (process.env.INGEST_API_KEY || "").trim();
 function requireIngestKey(req, res, next) {
   if (!INGEST_API_KEY) return next();
   const presented = String(req.get("x-api-key") || "").trim();
-  if (presented !== INGEST_API_KEY) {
+  // Constant-time compare of equal-length digests, so timing reveals nothing
+  // about how much of a guessed key was right.
+  const digest = (s) => createHash("sha256").update(s).digest();
+  if (!timingSafeEqual(digest(presented), digest(INGEST_API_KEY))) {
     return res.status(401).json({ ok: false, error: "Invalid or missing device API key" });
   }
   next();
@@ -175,12 +225,31 @@ async function recordLoginAttempt({ user_email, user_id = null, success, mfa_req
   );
 }
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// One password rule for every place a password is set (sign-up, profile,
+// reset, admin-created accounts) - they had drifted to three different rules.
+function STRONG_PASSWORD(pw) {
+  return typeof pw === "string" && pw.length >= 10 && pw.length <= 200 &&
+    /[a-z]/.test(pw) && /[A-Z]/.test(pw) && /[0-9]/.test(pw) && /[^A-Za-z0-9]/.test(pw);
+}
+const PASSWORD_RULE_MESSAGE = "Password must be at least 10 characters and include upper-case, lower-case, number, and special character";
+
+// Fingerprint of the stored hash. Put in the reset token and checked on use,
+// it makes the link single-use: once the password changes, the fingerprint no
+// longer matches and every earlier link for that account dies with it.
+function passwordFingerprint(hash) {
+  return createHash("sha256").update(String(hash)).digest("base64url").slice(0, 16);
+}
+
 function createPasswordResetToken(user) {
-  return signToken(user, { purpose: "password_reset" }, { expiresIn: "30m" });
+  return signToken(user, { purpose: "password_reset", pwv: passwordFingerprint(user.password_hash) }, { expiresIn: "30m" });
 }
 
 function verifyPasswordResetToken(token) {
-  const claims = jwt.verify(token, process.env.JWT_SECRET);
+  const claims = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
   if (claims.purpose !== "password_reset") {
     throw new Error("Invalid password reset token");
   }
@@ -218,8 +287,10 @@ async function sendPasswordResetEmail({ email, name, token, frontendUrl }) {
   const resetUrl = `${resolvedFrontendUrl.replace(/\/$/, "")}/reset-password?token=${encodeURIComponent(token)}`;
 
   if (!smtpConfigured || !emailTransporter) {
-    console.warn("SMTP settings are not fully configured. Password reset links will not be emailed.");
-    console.warn(`Password reset link for ${email}: ${resetUrl}`);
+    // The link itself is a live credential, and logs are read by more people
+    // and kept longer than a reset should live - so it is never written here.
+    // On the laptop the reset page shows it to the local browser instead.
+    console.warn("Password reset requested but email (SMTP) is not configured - no email sent.");
     return { fallback: true, resetUrl };
   }
 
@@ -232,7 +303,9 @@ async function sendPasswordResetEmail({ email, name, token, frontendUrl }) {
             `You requested a password reset for your Silencio account. Click the link below to set a new password:\n\n` +
             `${resetUrl}\n\n` +
             `This link expires in 30 minutes. If you did not request this, ignore this email.`,
-      html: `<p>Hi ${name || "library user"},</p>
+      // The name is user-supplied (sign-up form): escape it, or a name such as
+      // `<a href=...>` becomes a live link inside an official Silencio email.
+      html: `<p>Hi ${escapeHtml(name || "library user")},</p>
              <p>You requested a password reset for your Silencio account. Click the link below to set a new password:</p>
              <p><a href="${resetUrl}">Reset password</a></p>
              <p>This link expires in 30 minutes. If you did not request this, ignore this email.</p>`,
@@ -370,6 +443,16 @@ function adminSignupCodeMatches(supplied) {
   return timingSafeEqual(digest(supplied.trim()), digest(ADMIN_SIGNUP_CODE));
 }
 
+// True only for a request from this machine's own loopback socket. In the
+// cloud the platform proxy's address is never loopback from the app's point of
+// view, and with trust proxy on req.ip is the real visitor; X-Forwarded-For is
+// ignored locally (trust proxy off), so the check cannot be spoofed by header.
+function isLoopbackRequest(req) {
+  if (process.env.RAILWAY_ENVIRONMENT_NAME) return false;
+  const ip = String(req.socket?.remoteAddress || "");
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
 // Records a security-relevant event for an admin to review. Deliberately never
 // throws and never awaited by the caller: a failure to write the audit trail
 // must not turn into a failed request for the user, and must not change the
@@ -486,6 +569,7 @@ async function ensureSettingsSchema() {
 
 async function ensureNoisePipelineSchema() {
   await db.query(`ALTER TABLE floor_positions ADD COLUMN IF NOT EXISTS node_id VARCHAR(50)`);
+  await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS sessions_valid_after TIMESTAMPTZ`);
   await db.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS recovery_threshold INTEGER NOT NULL DEFAULT 48`);
   await db.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS ma_window_size INTEGER NOT NULL DEFAULT 5`);
   await db.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS sample_interval_ms INTEGER NOT NULL DEFAULT 200`);
@@ -811,7 +895,7 @@ app.get("/api/health", async (req, res) => {
 });
 
 // Create account
-app.post("/api/signup", enforceRateLimit, async (req, res) => {
+app.post("/api/signup", async (req, res) => {
   try {
     const { full_name, email, password, role, admin_code } = req.body;
     if (!full_name || !email || !password) {
@@ -824,9 +908,8 @@ app.post("/api/signup", enforceRateLimit, async (req, res) => {
       return res.status(400).json({ ok: false, error: "Invalid email address" });
     }
 
-    const passwordValid = typeof password === "string" && password.length >= 10 && /[a-z]/.test(password) && /[A-Z]/.test(password) && /[0-9]/.test(password) && /[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?]/.test(password);
-    if (!passwordValid) {
-      return res.status(400).json({ ok: false, error: "Password must be at least 10 characters and include upper-case, lower-case, number, and special character" });
+    if (!STRONG_PASSWORD(password)) {
+      return res.status(400).json({ ok: false, error: PASSWORD_RULE_MESSAGE });
     }
 
     // Self-registration creates Staff unless the applicant proves they were
@@ -878,7 +961,7 @@ app.post("/api/signup", enforceRateLimit, async (req, res) => {
 });
 
 // Login
-app.post("/api/login", enforceRateLimit, async (req, res) => {
+app.post("/api/login", async (req, res) => {
   try {
     const { email, password, mfa_code, mfa_token } = req.body;
     if (!email || !password) {
@@ -935,7 +1018,7 @@ app.post("/api/login", enforceRateLimit, async (req, res) => {
     }
 
     const user = { id: row.id, full_name: row.full_name, email: row.email, role: row.role, building_id: row.building_id };
-    const token = signToken(user);
+    const token = sessionTokenFor(user);
     await recordLoginAttempt({ user_email: normalizedEmail, user_id: row.id, success: true, req });
     res.json({ ok: true, user, token, mfa_enabled: mfaEnabled });
   } catch (e) {
@@ -956,13 +1039,17 @@ app.post("/api/password-reset/request", async (req, res) => {
     }
 
     const r = await db.query(
-      `SELECT id, full_name, email, role FROM users WHERE email = $1`,
+      `SELECT id, full_name, email, role, password_hash FROM users WHERE email = $1`,
       [normalizedEmail]
     );
 
-    const defaultFrontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
-    const requestOrigin = req.get("origin") || req.get("referer") || defaultFrontendUrl;
-    const frontendUrl = requestOrigin.replace(/\/$/, "");
+    // The link's host must come from our own list, never from the request: an
+    // attacker could send Origin: https://evil.example and the victim's email
+    // would carry their reset token to that site. Use the caller's origin only
+    // if it is one of the dashboards we serve.
+    const defaultFrontendUrl = (process.env.FRONTEND_URL || CORS_ORIGINS[0] || "http://localhost:5173").replace(/\/$/, "");
+    const requestOrigin = (req.get("origin") || "").replace(/\/$/, "");
+    const frontendUrl = [defaultFrontendUrl, ...CORS_ORIGINS].includes(requestOrigin) ? requestOrigin : defaultFrontendUrl;
 
     let response = { ok: true };
     if (r.rows.length > 0) {
@@ -974,7 +1061,12 @@ app.post("/api/password-reset/request", async (req, res) => {
         token,
         frontendUrl,
       });
-      if (emailResult?.fallback && emailResult.resetUrl) {
+      // Without SMTP the link used to be returned to whoever asked, so anyone
+      // could type an admin's email and take the account over - and since the
+      // cloud move "whoever asked" is the whole internet. Now it is only shown
+      // to a browser on the server's own machine (local development); in every
+      // other case it stays in the server log for the operator.
+      if (emailResult?.fallback && emailResult.resetUrl && isLoopbackRequest(req)) {
         response.fallback = true;
         response.resetUrl = emailResult.resetUrl;
       }
@@ -995,11 +1087,15 @@ app.post("/api/password-reset/confirm", async (req, res) => {
       return res.status(400).json({ ok: false, error: "Token and password are required" });
     }
 
-    if (typeof password !== "string" || password.length < 10) {
-      return res.status(400).json({ ok: false, error: "Password must be at least 10 characters" });
+    if (!STRONG_PASSWORD(password)) {
+      return res.status(400).json({ ok: false, error: PASSWORD_RULE_MESSAGE });
     }
 
     const claims = verifyPasswordResetToken(token);
+    const current = await db.query(`SELECT password_hash FROM users WHERE id = $1`, [claims.id]);
+    if (!current.rows.length || claims.pwv !== passwordFingerprint(current.rows[0].password_hash)) {
+      return res.status(401).json({ ok: false, error: "This reset link has already been used or is no longer valid. Request a new one." });
+    }
     const { hashPassword } = await import("./auth.js");
     const password_hash = await hashPassword(password);
     const result = await db.query(
@@ -1010,6 +1106,9 @@ app.post("/api/password-reset/confirm", async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ ok: false, error: "User not found" });
     }
+    // Whoever triggered the reset may have been locked out by someone using
+    // their account: sign every existing session out.
+    await endSessions(claims.id);
 
     res.json({ ok: true });
   } catch (e) {
@@ -1022,7 +1121,56 @@ function requireAuth(req) {
   const header = req.headers.authorization || "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : null;
   if (!token) throw new Error("No token provided");
-  return jwt.verify(token, process.env.JWT_SECRET);
+  const claims = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
+  // Every token is signed with the same secret, including two that must never
+  // open a session: the MFA challenge (issued after the password but BEFORE the
+  // 6-digit code - accepting it here let anyone with a password skip MFA) and
+  // the 30-minute password-reset token. Only plain session tokens pass.
+  if (claims.mfa_pending || claims.purpose) throw new Error("No token provided");
+  // A token carries the role it was issued with and lives 8 h, so demoting,
+  // disabling or deleting a user - or changing their password - must end the
+  // sessions they already hold. Tokens issued before the user's cut-off fail.
+  const cutoff = sessionCutoff.get(String(claims.id));
+  if (cutoff !== undefined && !(claims.iat > cutoff)) throw new Error("No token provided");
+  return claims;
+}
+
+// user id -> unix seconds; tokens issued earlier are rejected. Infinity = the
+// account is disabled. Mirrors users.sessions_valid_after / is_active and is
+// loaded at boot, so the check costs no database round trip per request.
+// Keys are strings: pg returns BIGINT/serial ids as text in some rows and the
+// routes parse them to numbers, and 12 !== "12" as a Map key.
+const sessionCutoff = new Map();
+async function loadSessionCutoffs() {
+  const r = await db.query(
+    `SELECT id, is_active, EXTRACT(EPOCH FROM sessions_valid_after)::bigint AS after
+       FROM users WHERE sessions_valid_after IS NOT NULL OR is_active = FALSE`
+  );
+  for (const row of r.rows) sessionCutoff.set(String(row.id), row.is_active === false ? Infinity : Number(row.after));
+}
+// Session token stamped strictly after the user's cut-off. JWT times are whole
+// seconds, so a token issued in the same second as a cut-off would otherwise be
+// indistinguishable from one issued just before it.
+function sessionTokenFor(user) {
+  const cutoff = sessionCutoff.get(String(user.id));
+  const now = Math.floor(Date.now() / 1000);
+  return signToken(user, { iat: Number.isFinite(cutoff) ? Math.max(now, cutoff + 1) : now });
+}
+
+// Ends every session the user holds: tokens issued at or before this second
+// fail from now on. Fresh ones come from sessionTokenFor().
+async function endSessions(userId, { disabled = false } = {}) {
+  // The app's clock, not the database's: tokens are stamped with the app's
+  // time, and a database a second ahead would reject the fresh token too.
+  // Always move past the previous cut-off: sessionTokenFor() may already have
+  // stamped a token at previous+1, and it must die with this cut-off too.
+  const prev = sessionCutoff.get(String(userId));
+  const now = Math.max(Math.floor(Date.now() / 1000), Number.isFinite(prev) ? prev + 1 : 0);
+  const r = await db.query(
+    `UPDATE users SET sessions_valid_after = to_timestamp($2) WHERE id = $1 RETURNING id`,
+    [userId, now]
+  );
+  sessionCutoff.set(String(userId), !r.rows.length || disabled ? Infinity : now);
 }
 
 function isAdmin(claims) {
@@ -1164,10 +1312,26 @@ app.post("/api/mfa/disable", async (req, res) => {
 app.patch("/api/me", async (req, res) => {
   try {
     const claims = requireAuth(req);
-    const { full_name, password, email } = req.body;
+    const { full_name, password, email, current_password } = req.body;
 
     if (full_name && full_name.length > 120) {
       return res.status(400).json({ ok: false, error: "Name too long" });
+    }
+
+    // Changing the password or the login email takes over the account, so a
+    // session alone is not enough: anyone at an unlocked laptop, or holding a
+    // stolen token, could otherwise lock the owner out. Ask for the current
+    // password, and hold new passwords to the same rule as sign-up.
+    const me = (await db.query(`SELECT email, password_hash FROM users WHERE id = $1`, [claims.id])).rows[0];
+    if (!me) return res.status(401).json({ ok: false, error: "No token provided" });
+    const emailChanging = email && String(email).trim().toLowerCase() !== me.email;
+    if (password || emailChanging) {
+      if (!current_password || !(await verifyPassword(String(current_password), me.password_hash))) {
+        return res.status(403).json({ ok: false, error: "Enter your current password to change your password or email." });
+      }
+    }
+    if (password && !STRONG_PASSWORD(password)) {
+      return res.status(400).json({ ok: false, error: PASSWORD_RULE_MESSAGE });
     }
 
     const updates = [];
@@ -1199,7 +1363,10 @@ app.patch("/api/me", async (req, res) => {
       values
     );
     const updatedUser = r.rows[0];
-    const token = signToken(updatedUser);
+    // A new password signs out every other session (a thief's included); this
+    // device gets a fresh token issued after the cut-off.
+    if (password || emailChanging) await endSessions(claims.id);
+    const token = sessionTokenFor(updatedUser);
     res.json({ ok: true, user: updatedUser, token });
   } catch (e) {
     if (e.code === "23505") {
@@ -1896,15 +2063,19 @@ app.post("/api/noise/readings/batch", requireIngestKey, async (req, res) => {
 
 app.patch("/api/noise/tables/:nodeId/address", async (req, res) => {
   try {
-    requireAuth(req);
-    const nodeId = req.params.nodeId;
+    const claims = requireAuth(req);
+    const nodeId = String(req.params.nodeId || "").trim();
     if (!nodeId) {
       return res.status(400).json({ ok: false, error: "Missing node ID" });
     }
+    // Staff may only clear escalation on tables in their own building.
+    const device = await db.query(`SELECT building_id FROM devices WHERE node_id = $1`, [nodeId]);
+    if (device.rows.length === 0) return res.status(404).json({ ok: false, error: "Device not found" });
+    requireBuildingAccess(claims, device.rows[0].building_id);
     await resetEscalationForNode(nodeId);
     res.json({ ok: true, node_id: nodeId, addressed: true });
   } catch (e) {
-    res.status(e.message === "No token provided" ? 401 : 500).json({ ok: false, error: e.message });
+    res.status(errorStatus(e)).json({ ok: false, error: e.message });
   }
 });
 
@@ -2709,6 +2880,12 @@ app.post("/api/users", async (req, res) => {
     if (!full_name || !email || !password) {
       return res.status(400).json({ ok: false, error: "Missing required fields" });
     }
+    if (String(full_name).length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
+      return res.status(400).json({ ok: false, error: "Enter a name (max 120 characters) and a valid email address" });
+    }
+    if (!STRONG_PASSWORD(password)) {
+      return res.status(400).json({ ok: false, error: PASSWORD_RULE_MESSAGE });
+    }
     const safeBuilding = building_id || "B1";
     const { hashPassword } = await import("./auth.js");
     const password_hash = await hashPassword(password);
@@ -2995,6 +3172,7 @@ app.patch("/api/users/:id/role", async (req, res) => {
     if (r.rows.length === 0) {
       return res.status(404).json({ ok: false, error: "User not found" });
     }
+    await endSessions(targetId);
     await recordAdminAction(admin.full_name || admin.email || "Admin", "Updated user role", `Changed role for ${r.rows[0].full_name} (${r.rows[0].email}) to ${safeRole}`);
     res.json({ ok: true, user: r.rows[0] });
   } catch (e) {
@@ -3027,6 +3205,9 @@ app.patch("/api/users/:id/building", async (req, res) => {
       [building_id, targetId]
     );
     if (!r.rowCount) return res.status(404).json({ ok: false, error: "User not found" });
+    // Their token still names the old building; end it so the move takes
+    // effect now rather than when they next happen to sign in.
+    await endSessions(targetId);
 
     await recordAdminAction(
       admin.full_name || admin.email || "Admin",
@@ -3064,6 +3245,8 @@ app.patch("/api/users/:id/active", async (req, res) => {
     if (r.rows.length === 0) {
       return res.status(404).json({ ok: false, error: "User not found" });
     }
+    if (r.rows[0].is_active) sessionCutoff.delete(String(targetId));
+    await endSessions(targetId, { disabled: !r.rows[0].is_active });
     await recordAdminAction(admin.full_name || admin.email || "Admin", "Toggled user status", `${r.rows[0].full_name} (${r.rows[0].email}) ${r.rows[0].is_active ? 'enabled' : 'disabled'}`);
     res.json({ ok: true, user: r.rows[0] });
   } catch (e) {
@@ -3086,6 +3269,7 @@ app.delete("/api/users/:id", async (req, res) => {
     if (r.rows.length === 0) {
       return res.status(404).json({ ok: false, error: "User not found" });
     }
+    sessionCutoff.set(String(targetId), Infinity); // row is gone; block its tokens in memory
     await recordAdminAction(admin.full_name || admin.email || "Admin", "Deleted user", `Deleted user ${r.rows[0].full_name} (${r.rows[0].email})`);
     res.json({ ok: true });
   } catch (e) {
@@ -3339,6 +3523,7 @@ if (!process.env.DATABASE_URL) {
 
 await ensureSettingsSchema();
 await ensureNoisePipelineSchema();
+await loadSessionCutoffs();
 startOfflineDeviceSweep();
 startEscalationSweep();
 startBaselineSweep();
