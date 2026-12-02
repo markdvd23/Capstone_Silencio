@@ -49,8 +49,33 @@ import {
 
 dotenv.config();
 const app = express();
-app.use(cors());
+
+// Behind a cloud proxy (Railway, Render) every request arrives from the
+// proxy's address. Without this, req.ip is the same for every visitor and the
+// login limit below (8 per 15 min) is shared by everyone - one panel demo could
+// lock all users out. Trusting one hop reads the real client from
+// X-Forwarded-For. Only in the cloud: on the laptop there is no proxy, and
+// trusting the header there would let anyone on the network fake it to dodge
+// the limit. On automatically on Railway; TRUST_PROXY=1 turns it on elsewhere.
+if (process.env.TRUST_PROXY || process.env.RAILWAY_ENVIRONMENT_NAME) {
+  app.set("trust proxy", Number(process.env.TRUST_PROXY) || 1);
+}
+
+// Comma-separated list of dashboard addresses allowed to call this API, e.g.
+// "https://silencio.vercel.app". Unset = allow any origin (local development).
+// Devices are unaffected: CORS only applies to browsers.
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || "")
+  .split(",")
+  .map((s) => s.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+app.use(cors(CORS_ORIGINS.length ? { origin: CORS_ORIGINS } : undefined));
 app.use(express.json());
+
+// Origins the CSP lets a page served from here talk to. Built from the same
+// settings so it never pins localhost in the cloud.
+const CSP_CONNECT_SRC = ["'self'", ...CORS_ORIGINS, process.env.PUBLIC_API_URL || "http://localhost:4000"]
+  .map((s) => s.replace(/\/+$/, ""))
+  .join(" ");
 
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -58,7 +83,7 @@ app.use((req, res, next) => {
   res.setHeader("X-XSS-Protection", "1; mode=block");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
-  res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; connect-src 'self' http://localhost:4000; img-src 'self' data:; style-src 'self' 'unsafe-inline';");
+  res.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self'; connect-src ${CSP_CONNECT_SRC}; img-src 'self' data:; style-src 'self' 'unsafe-inline';`);
   next();
 });
 
@@ -3263,7 +3288,11 @@ app.use((err, req, res, next) => {
 
 const PORT = process.env.PORT || 4000;
 // The name the devices resolve. Must match SERVER_HOST in the firmware secrets.
+// "off" disables it. In the cloud it is off automatically: mDNS is link-local,
+// so nothing outside the host's own network could ever hear it.
 const MDNS_HOSTNAME = process.env.MDNS_HOSTNAME || "silencio";
+const MDNS_ENABLED =
+  MDNS_HOSTNAME.toLowerCase() !== "off" && !process.env.RAILWAY_ENVIRONMENT_NAME;
 
 if (!process.env.JWT_SECRET) {
   console.error("JWT_SECRET is not set. Every token would be signed with `undefined` — refusing to start.");
@@ -3295,7 +3324,14 @@ if (INGEST_API_KEY) {
   console.warn("INGEST_API_KEY is not set. /api/noise/readings accepts unauthenticated posts from anyone on the network.");
 }
 app.listen(PORT, "0.0.0.0", async () => {
-  console.log(`Silencio backend running on http://localhost:${PORT}`);
+  console.log(`Silencio backend running on port ${PORT}`);
+  console.log(CORS_ORIGINS.length
+    ? `CORS: dashboard origins allowed: ${CORS_ORIGINS.join(", ")}`
+    : "CORS: CORS_ORIGINS not set - any origin may call the API (fine for local development).");
+  if (!MDNS_ENABLED) {
+    console.log("mDNS: off (cloud or MDNS_HOSTNAME=off). Devices reach this server by its public URL.");
+    return;
+  }
   // Let the devices find us by name. Without this they carry a hardcoded IP
   // that goes stale every time DHCP hands out a different lease.
   try {
