@@ -234,7 +234,7 @@ export default function CreateAccount() {
             <div style={{ display: "flex", background: "#141417", border: `1px solid ${C.line2}`,
               borderRadius: 14, padding: 4, gap: 4 }}>
               {["Library Admin", "Staff"].map((r) => (
-                <button key={r} onClick={() => setRole(r)} style={{
+                <button key={r} type="button" onClick={() => setRole(r)} style={{
                   flex: 1, padding: 12, borderRadius: 12, border: "none", cursor: "pointer",
                   fontSize: 14, fontWeight: role === r ? 700 : 500,
                   background: role === r ? C.yellow : "transparent",
@@ -246,10 +246,15 @@ export default function CreateAccount() {
             <label className="form-label">PASSWORD</label>
             <div style={{ position: "relative" }}>
               <input className="input-field" type={showPw ? "text" : "password"} value={password}
-                onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" />
-              <button className="small-link" onClick={() => setShowPw(!showPw)} style={{
-                position: "absolute", right: 14, top: 18, background: "none", border: "none",
-                cursor: "pointer", fontSize: 13, fontWeight: 700 }}>
+                onChange={(e) => setPassword(e.target.value)} placeholder="••••••••"
+                style={{ paddingRight: 64 }} />
+              {/* Not "small-link": inside .auth-panel--form that class is forced to
+                  width:100%, which stretched this button over the whole box and
+                  swallowed every click, so the password field could not be typed in. */}
+              <button type="button" className="silencio-link" onClick={() => setShowPw(!showPw)} style={{
+                position: "absolute", right: 14, top: "50%", transform: "translateY(-50%)",
+                background: "none", border: "none", padding: 0,
+                color: C.yellow, cursor: "pointer", fontSize: 13, fontWeight: 700 }}>
                 {showPw ? "Hide" : "Show"}
               </button>
             </div>
