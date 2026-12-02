@@ -20,7 +20,16 @@
 #include <Preferences.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
 #include "secrets.h"
+#include "root_cas.h"
+
+// Cloud backend base URL, e.g. "https://silencio.up.railway.app". Optional in
+// secrets.h; normally set at runtime with `host https://...`. Empty = local mode.
+#ifndef SERVER_URL
+#define SERVER_URL ""
+#endif
 
 // ---- Where the server lives ----
 //
@@ -267,6 +276,49 @@ static bool parseCredentials(const String& arg, String& ssid, String& pass) {
   token(pass);
   return true;
 }
+// ---- Cloud mode ----
+//
+// With a server URL set, the coordinator posts over the internet (HTTPS) to a
+// hosted backend instead of looking for one on the local network. mDNS and the
+// subnet checks below are for local mode only: they cannot reach a cloud host.
+//
+// Stored under "url". A missing key means nobody has chosen yet and SERVER_URL
+// from secrets.h applies; an empty string means local mode was chosen on
+// purpose (`host auto` / `host <ip>`), so a compiled-in URL cannot override it.
+static String cloudUrl;
+// `tls insecure`: skip the certificate check. An emergency switch for when the
+// host changes certificate authority right before a demo; off by default and
+// announced at every boot while on.
+static bool tlsInsecure = false;
+
+static bool cloudMode() { return cloudUrl.length() > 0; }
+
+static void loadCloudSettings() {
+  cloudUrl = prefs.isKey("url") ? prefs.getString("url", "") : String(SERVER_URL);
+  tlsInsecure = prefs.getBool("tlsoff", false);
+}
+
+// Accepts "https://x.up.railway.app", with or without a trailing slash or the
+// full endpoint path, and keeps only the base.
+static String normaliseUrl(String u) {
+  u.trim();
+  while (u.endsWith("/")) u.remove(u.length() - 1);
+  const char* endpoint = "/api/noise/readings/batch";
+  if (u.endsWith(endpoint)) u.remove(u.length() - strlen(endpoint));
+  return u;
+}
+
+// A certificate is valid only between two dates, so checking one needs today's
+// date. A fresh boot believes it is 1970, every certificate looks "not yet
+// valid", and the handshake fails exactly as if the server were down. Time comes
+// from NTP once Wi-Fi is up; HTTPS waits for it rather than skip the check.
+static bool clockStarted = false;
+static void startClock() {
+  configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
+  clockStarted = true;
+}
+static bool clockValid() { return time(nullptr) > 1700000000; }  // after Nov 2023
+
 static IPAddress serverIp;
 static bool serverIpKnown = false;
 // True when the address came from `host <ip>` rather than from discovery.
@@ -588,26 +640,68 @@ static void forwardBatch() {
   readings += ']';
 
   if (count == 0) return;
-  if (!resolveServer()) return;
+
+  String url;
+  if (cloudMode()) {
+    if (WiFi.status() != WL_CONNECTED) return;
+    if (cloudUrl.startsWith("https://") && !tlsInsecure && !clockValid()) {
+      if (!clockStarted) startClock();
+      // Readings stay pending, so nothing is lost while the clock is set.
+      static uint32_t lastClockNote = 0;
+      if (!lastClockNote || millis() - lastClockNote > 10000) {
+        lastClockNote = millis();
+        Serial.println(F("waiting for the clock (NTP) before HTTPS - readings held"));
+      }
+      return;
+    }
+    url = cloudUrl + "/api/noise/readings/batch";
+  } else {
+    if (!resolveServer()) return;
+    url = String("http://") + serverIp.toString() + ":" + String(API_PORT) + "/api/noise/readings/batch";
+  }
+  const bool useTls = url.startsWith("https://");
 
   // Static, not local: a fresh WiFiClient per call meant a complete TCP
   // handshake every two seconds. On a quiet home network that is invisible; on
   // a campus channel running at 76% utilisation most handshakes simply died,
   // and the POST came back -1 (connection failed) four times out of five. The
   // payload was never the problem - setting one up was. Keeping the socket
-  // alive between forwards removes that per-batch handshake entirely.
-  static WiFiClient client;
+  // alive between forwards removes that per-batch handshake entirely. That
+  // matters even more over HTTPS, where a TLS handshake costs about a second.
+  static WiFiClient plainClient;
   static HTTPClient http;
-  String url = String("http://") + serverIp.toString() + ":" + String(API_PORT) + "/api/noise/readings/batch";
+  // Recreated, not reconfigured, when `tls` changes: in this framework
+  // setInsecure() cannot be undone on the same object, so `tls verify` would
+  // otherwise keep skipping the check.
+  static WiFiClientSecure* secureClient = nullptr;
+  static bool secureIsInsecure = false;
+  static String lastUrl;
+  if (useTls && (!secureClient || secureIsInsecure != tlsInsecure)) {
+    delete secureClient;
+    secureClient = new WiFiClientSecure();
+    if (tlsInsecure) secureClient->setInsecure();
+    else secureClient->setCACert(ROOT_CAS_PEM);
+    secureClient->setHandshakeTimeout(10);  // seconds; the default is 120
+    secureIsInsecure = tlsInsecure;
+  }
+  // A kept-alive socket belongs to the old server; never reuse it for a new one.
+  if (url != lastUrl) {
+    plainClient.stop();
+    if (secureClient) secureClient->stop();
+    lastUrl = url;
+  }
+  WiFiClient& client = useTls ? static_cast<WiFiClient&>(*secureClient) : plainClient;
+
   if (!http.begin(client, url)) {
     Serial.println(F("HTTP begin failed"));
     return;
   }
   http.setReuse(true);
   // Generous enough to ride out a congested channel without stacking up behind
-  // the next forward, which comes around every FORWARD_INTERVAL_MS.
-  http.setConnectTimeout(4000);
-  http.setTimeout(4000);
+  // the next forward, which comes around every FORWARD_INTERVAL_MS. The
+  // internet path (mobile data, TLS) gets more room than the local one.
+  http.setConnectTimeout(cloudMode() ? 8000 : 4000);
+  http.setTimeout(cloudMode() ? 6000 : 4000);
   http.addHeader(F("Content-Type"), F("application/json"));
   if (sizeof(INGEST_API_KEY) > 1) {
     http.addHeader(F("x-api-key"), INGEST_API_KEY);
@@ -624,7 +718,7 @@ static void forwardBatch() {
 
   if (code == 200) {
     forwardsOk++;
-    rememberWorkingHost(serverIp);
+    if (!cloudMode()) rememberWorkingHost(serverIp);
     // Cleared only now. If the POST failed the readings stay pending and go out
     // with the next attempt, so a brief network drop delays data rather than
     // losing it.
@@ -634,9 +728,21 @@ static void forwardBatch() {
   } else {
     forwardsFailed++;
     Serial.printf("forward failed (%d) for %u table(s)\n", code, count);
-    // The server has most likely moved; look it up again rather than hammering
-    // an address that is no longer answering.
-    if (code < 0) invalidateServer();
+    if (cloudMode()) {
+      // A TLS failure and a dead server both come back as -1; the TLS layer's
+      // own message is what tells them apart ("certificate verify failed").
+      if (code < 0 && useTls && secureClient) {
+        char err[100];
+        if (secureClient->lastError(err, sizeof(err)) != 0) {
+          Serial.printf("  TLS: %s\n", err);
+        }
+      }
+      if (code == 401) Serial.println(F("  401: INGEST_API_KEY here differs from the server's"));
+    } else if (code < 0) {
+      // The server has most likely moved; look it up again rather than
+      // hammering an address that is no longer answering.
+      invalidateServer();
+    }
   }
 }
 
@@ -691,6 +797,14 @@ static void printStatus() {
                 WiFi.localIP().toString().c_str(), WiFi.channel());
   Serial.print(F("MAC (give this to the table nodes): "));
   Serial.println(WiFi.macAddress());
+  if (cloudMode()) {
+    Serial.printf("server: cloud %s  certificate=%s  clock=%s\n", cloudUrl.c_str(),
+                  tlsInsecure ? "NOT CHECKED" : "checked",
+                  clockValid() ? "set" : "not set");
+  } else {
+    Serial.printf("server: local %s\n",
+                  serverIpKnown ? serverIp.toString().c_str() : "(not resolved)");
+  }
   Serial.printf("forwards ok=%lu failed=%lu\n",
                 (unsigned long)forwardsOk, (unsigned long)forwardsFailed);
   // Compare "frames heard" against a node's own "readings broadcast" (its
@@ -724,7 +838,7 @@ static void applyCommand(String raw) {
   line.toLowerCase();
 
   if (line == "help") {
-    Serial.println(F("commands: status | mac | channel | wifi | host | send"));
+    Serial.println(F("commands: status | mac | channel | wifi | host | tls | send"));
   } else if (line == "status") {
     printStatus();
   } else if (line == "mac") {
@@ -779,10 +893,38 @@ static void applyCommand(String raw) {
     }
   } else if (line == "send") {
     forwardBatch();
-  } else if (line.startsWith("host")) {
-    String arg = line.substring(4);
+  } else if (line.startsWith("tls")) {
+    String arg = line.substring(3);
     arg.trim();
+    if (arg == "insecure") {
+      tlsInsecure = true;
+      prefs.putBool("tlsoff", true);
+      Serial.println(F("WARNING: certificate checking is OFF. Emergency use only -"));
+      Serial.println(F("the coordinator no longer verifies who it is talking to. 'tls verify' to undo."));
+    } else if (arg == "verify") {
+      tlsInsecure = false;
+      prefs.putBool("tlsoff", false);
+      Serial.println(F("certificate checking ON (built-in root certificates)"));
+    } else {
+      Serial.printf("certificate checking: %s\n", tlsInsecure ? "OFF (tls insecure)" : "on");
+      Serial.println(F("usage: tls verify | tls insecure"));
+    }
+  } else if (line.startsWith("host")) {
+    // From raw, not line: a URL is kept as typed.
+    String arg = raw.substring(4);
+    arg.trim();
+    String argLower = arg;
+    argLower.toLowerCase();
     if (!arg.length()) {
+      Serial.printf("mode        : %s\n", cloudMode() ? "CLOUD" : "local network");
+      if (cloudMode()) {
+        Serial.printf("cloud server: %s\n", cloudUrl.c_str());
+        Serial.printf("certificate : %s\n",
+                      tlsInsecure ? "NOT CHECKED (tls insecure)" : "checked against built-in roots");
+        Serial.printf("clock       : %s\n", clockValid() ? "set" : "not set yet (HTTPS waits for it)");
+        Serial.println(F("('host auto' or 'host <ip>' returns to local mode)"));
+        return;
+      }
       Serial.printf("looking for : %s.local\n", SERVER_HOST);
       Serial.printf("using now   : %s\n",
                     serverIpKnown ? serverIp.toString().c_str() : "(not resolved)");
@@ -792,16 +934,29 @@ static void applyCommand(String raw) {
       uint32_t r = prefs.getUInt("host", 0);
       Serial.printf("last working: %s\n", r ? IPAddress(r).toString().c_str() : "(none)");
       Serial.printf("built-in    : %s:%d\n", API_HOST, API_PORT);
-    } else if (arg == "auto") {
+    } else if (argLower.startsWith("https://") || argLower.startsWith("http://")) {
+      cloudUrl = normaliseUrl(arg);
+      prefs.putString("url", cloudUrl);
+      Serial.printf("CLOUD mode: posting to %s/api/noise/readings/batch\n", cloudUrl.c_str());
+      Serial.println(F("(survives reboot; 'host auto' returns to local mode)"));
+      if (argLower.startsWith("http://")) {
+        Serial.println(F("warning: http:// is not encrypted - the API key crosses the internet in clear text"));
+      }
+      if (!clockValid()) startClock();
+    } else if (argLower == "auto") {
+      cloudUrl = "";
+      prefs.putString("url", "");   // local chosen on purpose
       prefs.remove("pin");
       prefs.remove("host");
       serverIpKnown = false;
       serverPinned = false;
-      Serial.println(F("cleared — will resolve by name again"));
+      Serial.println(F("local mode - will resolve by name again"));
       resolveServer(true);
     } else {
       IPAddress manual;
       if (manual.fromString(arg)) {
+        cloudUrl = "";
+        prefs.putString("url", "");   // pinning a local server means local mode
         serverIp = manual;
         serverIpKnown = true;
         serverPinned = true;
@@ -809,7 +964,7 @@ static void applyCommand(String raw) {
         Serial.printf("server pinned to %s on this network (survives reboot; 'host auto' to undo)\n",
                       manual.toString().c_str());
       } else {
-        Serial.println(F("usage: host 192.168.1.50   |   host auto"));
+        Serial.println(F("usage: host https://your-app.up.railway.app | host 192.168.1.50 | host auto"));
       }
     }
   } else {
@@ -822,7 +977,9 @@ static void handleSerial() {
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
       if (cmdLine.length()) { applyCommand(cmdLine); cmdLine = ""; }
-    } else if (isprint((int)c) && cmdLine.length() < 64) {
+    // 160, not 64: `host https://<project>-production.up.railway.app` alone
+    // runs past 64 characters, and a truncated URL fails like a dead server.
+    } else if (isprint((int)c) && cmdLine.length() < 160) {
       cmdLine += c;
     }
   }
@@ -845,6 +1002,15 @@ void setup() {
   // This is the usual reason ESP-NOW appears broken alongside Wi-Fi.
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
+  loadCloudSettings();
+  if (cloudMode()) {
+    Serial.printf("server: CLOUD %s\n", cloudUrl.c_str());
+    if (tlsInsecure) {
+      Serial.println(F("WARNING: certificate checking is OFF (tls insecure). 'tls verify' to turn it on."));
+    }
+  } else {
+    Serial.println(F("server: local network (mDNS / pinned address)"));
+  }
   loadSaved();
   migrateSingleNetwork();
   printKnownNetworks();
@@ -860,12 +1026,13 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("Wi-Fi OK, IP=%s channel=%d\n",
                   WiFi.localIP().toString().c_str(), WiFi.channel());
+    startClock();   // cheap, and ready before the first HTTPS forward
     if (MDNS.begin(COORDINATOR_ID)) {
       Serial.printf("mDNS started, looking for %s.local\n", SERVER_HOST);
     } else {
       Serial.println(F("mDNS failed to start — falling back to stored/built-in address."));
     }
-    resolveServer(true);
+    if (!cloudMode()) resolveServer(true);
   } else {
     Serial.println(F("Wi-Fi failed — will keep retrying. ESP-NOW still active."));
   }
@@ -902,8 +1069,10 @@ static void sendHeartbeat() {
   hb.magic = HEARTBEAT_MAGIC;
   strncpy(hb.coordinator_id, COORDINATOR_ID, sizeof(hb.coordinator_id) - 1);
   // Share whatever address we resolved, so nodes can reach the server on their
-  // own if this coordinator later goes down.
-  hb.server_ip = serverIpKnown ? (uint32_t)serverIp : 0;
+  // own if this coordinator later goes down. Not in cloud mode: nodes post
+  // plain HTTP to an IP, which a cloud host cannot take, and 0 tells them to
+  // keep what they had.
+  hb.server_ip = (!cloudMode() && serverIpKnown) ? (uint32_t)serverIp : 0;
   // Sent twice, for the same reason readings are sent three times: an
   // unacknowledged broadcast on this link arrives roughly one time in five.
   // A node that misses too many of these concludes the coordinator has died
@@ -934,7 +1103,8 @@ static void retryWifiIfDown() {
       // A new association may mean a new network, so re-resolve rather than
       // trusting an address learned on the previous one.
       MDNS.begin(COORDINATOR_ID);
-      resolveServer(true);
+      startClock();
+      if (!cloudMode()) resolveServer(true);
     }
     return;
   }

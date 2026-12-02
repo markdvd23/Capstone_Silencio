@@ -16,6 +16,11 @@
 // Resolved by mDNS at runtime; must match MDNS_HOSTNAME in the backend .env.
 #define SERVER_HOST     "silencio"
 
+// Cloud backend (optional). When set, the coordinator posts here over HTTPS
+// instead of looking for a server on the local network. Usually left out and
+// set at runtime instead with:  host https://your-app.up.railway.app
+// #define SERVER_URL      "https://your-app.up.railway.app"
+
 // Only used if the name cannot be resolved and nothing is remembered.
 #define API_HOST        "192.168.1.103"
 #define API_PORT        4000
