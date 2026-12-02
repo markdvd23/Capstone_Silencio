@@ -13,6 +13,7 @@ import {
 } from "./auth.js";
 import jwt from "jsonwebtoken";
 import nodemailer from "nodemailer";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { getDashboardData, listBuildings } from "./dashboardData.js";
 import { startMdnsResponder } from "./mdns.js";
 import {
@@ -354,6 +355,21 @@ function startEscalationSweep() {
   console.log(`Escalation engine active: alerts escalate to high priority after ${ESCALATION_AFTER_MINUTES} min unhandled`);
 }
 
+// Admin sign-up code. Both sides are hashed to equal-length digests before
+// timingSafeEqual, so neither the comparison time nor a length mismatch tells
+// a guesser how close they were. Short codes are refused at boot-time use: a
+// guessable code on a public endpoint would be worse than no admin sign-up.
+const ADMIN_SIGNUP_CODE = (process.env.ADMIN_SIGNUP_CODE || "").trim();
+if (ADMIN_SIGNUP_CODE && ADMIN_SIGNUP_CODE.length < 12) {
+  console.warn("ADMIN_SIGNUP_CODE is shorter than 12 characters - admin sign-up stays closed until it is longer.");
+}
+function adminSignupCodeMatches(supplied) {
+  if (!ADMIN_SIGNUP_CODE || ADMIN_SIGNUP_CODE.length < 12) return false;
+  if (typeof supplied !== "string" || !supplied) return false;
+  const digest = (s) => createHash("sha256").update(s).digest();
+  return timingSafeEqual(digest(supplied.trim()), digest(ADMIN_SIGNUP_CODE));
+}
+
 // Records a security-relevant event for an admin to review. Deliberately never
 // throws and never awaited by the caller: a failure to write the audit trail
 // must not turn into a failed request for the user, and must not change the
@@ -362,6 +378,7 @@ function startEscalationSweep() {
 function logSecurityEvent(req, alertType, details = {}, severity = "medium") {
   const titles = {
     signup_role_escalation_attempt: "Sign-up attempted to claim a privileged role",
+    signup_admin_code_rejected: "Admin sign-up refused: wrong or missing admin access code",
   };
   db.query(
     `INSERT INTO security_alerts (alert_type, severity, title, details, user_email, ip_address)
@@ -796,7 +813,7 @@ app.get("/api/health", async (req, res) => {
 // Create account
 app.post("/api/signup", enforceRateLimit, async (req, res) => {
   try {
-    const { full_name, email, password, role } = req.body;
+    const { full_name, email, password, role, admin_code } = req.body;
     if (!full_name || !email || !password) {
       return res.status(400).json({ ok: false, error: "Missing required fields" });
     }
@@ -812,19 +829,36 @@ app.post("/api/signup", enforceRateLimit, async (req, res) => {
       return res.status(400).json({ ok: false, error: "Password must be at least 10 characters and include upper-case, lower-case, number, and special character" });
     }
 
-    // Self-registration always creates Staff. It used to honour a `role` field
-    // from the request body, validated only against the list of legal roles —
-    // so anyone who could reach this endpoint could hand themselves "Library
-    // Admin" by adding one line to the request, and admins bypass building
-    // scoping entirely. Privilege is granted by an existing admin through
-    // PATCH /api/users/:id/role, never claimed by the applicant.
-    if (role && role !== "Staff") {
+    // Self-registration creates Staff unless the applicant proves they were
+    // handed the admin access code. Honouring a bare `role` field let anyone
+    // who could reach this endpoint make themselves "Library Admin" (admins
+    // bypass building scoping), and since the cloud move the endpoint is on
+    // the public internet. The code lives only in ADMIN_SIGNUP_CODE (Railway
+    // variables / local .env); unset means admin sign-up is closed and admins
+    // are made by an existing admin via PATCH /api/users/:id/role. A wrong code
+    // is refused outright rather than downgraded to Staff, so the applicant
+    // learns their admin request failed instead of silently getting less.
+    let safeRole = "Staff";
+    if (role === "Library Admin") {
+      if (!adminSignupCodeMatches(admin_code)) {
+        logSecurityEvent(req, "signup_admin_code_rejected", {
+          email: normalizedEmail,
+          code_supplied: Boolean(admin_code),
+        }, "high");
+        return res.status(403).json({
+          ok: false,
+          error: ADMIN_SIGNUP_CODE
+            ? "Invalid admin access code. Ask your Library Admin for the code, or sign up as Staff."
+            : "Admin sign-up is closed. Sign up as Staff and ask a Library Admin to promote you.",
+        });
+      }
+      safeRole = "Library Admin";
+    } else if (role && role !== "Staff") {
       logSecurityEvent(req, "signup_role_escalation_attempt", {
         email: normalizedEmail,
         requested_role: String(role).slice(0, 64),
       });
     }
-    const safeRole = "Staff";
     const password_hash = await hashPassword(password);
     const r = await db.query(
       `INSERT INTO users (full_name, email, password_hash, role)
@@ -3323,6 +3357,9 @@ if (INGEST_API_KEY) {
 } else {
   console.warn("INGEST_API_KEY is not set. /api/noise/readings accepts unauthenticated posts from anyone on the network.");
 }
+console.log(ADMIN_SIGNUP_CODE.length >= 12
+  ? "Admin sign-up: open to holders of ADMIN_SIGNUP_CODE (others are refused and logged)."
+  : "Admin sign-up: closed (ADMIN_SIGNUP_CODE unset). Self sign-up creates Staff only.");
 app.listen(PORT, "0.0.0.0", async () => {
   console.log(`Silencio backend running on port ${PORT}`);
   console.log(CORS_ORIGINS.length

@@ -14,7 +14,10 @@ export default function CreateAccount() {
   const navigate = useNavigate();
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
-  const [role, setRole] = useState("Library Admin");
+  // Staff by default: admin needs the access code, so defaulting to it would
+  // make every ordinary sign-up fail until the user noticed the toggle.
+  const [role, setRole] = useState("Staff");
+  const [adminCode, setAdminCode] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [showPw, setShowPw] = useState(false);
@@ -44,6 +47,9 @@ export default function CreateAccount() {
     if (!passwordValid) {
       setError("Password must be at least 10 characters and include uppercase, lowercase, a number, and a symbol."); return;
     }
+    if (role === "Library Admin" && !adminCode.trim()) {
+      setError("Enter the admin access code, or sign up as Staff."); return;
+    }
     if (!agree) {
       setError("Please agree to the acceptable-use policy."); return;
     }
@@ -51,6 +57,7 @@ export default function CreateAccount() {
     try {
       await api.signup({
         full_name: trimmedName, email: normalizedEmail, password, role,
+        ...(role === "Library Admin" ? { admin_code: adminCode.trim() } : {}),
       });
       window.dispatchEvent(new CustomEvent("silencio:notify", { detail: { message: "Account created successfully. Please log in.", type: "success" } }));
       navigate("/");
@@ -233,7 +240,7 @@ export default function CreateAccount() {
             <label className="form-label">ROLE</label>
             <div style={{ display: "flex", background: "#141417", border: `1px solid ${C.line2}`,
               borderRadius: 14, padding: 4, gap: 4 }}>
-              {["Library Admin", "Staff"].map((r) => (
+              {["Staff", "Library Admin"].map((r) => (
                 <button key={r} type="button" onClick={() => setRole(r)} style={{
                   flex: 1, padding: 12, borderRadius: 12, border: "none", cursor: "pointer",
                   fontSize: 14, fontWeight: role === r ? 700 : 500,
@@ -242,6 +249,18 @@ export default function CreateAccount() {
                   transition: "background .15s ease, color .15s ease" }}>{r}</button>
               ))}
             </div>
+
+            {role === "Library Admin" && (
+              <>
+                <label className="form-label">ADMIN ACCESS CODE</label>
+                <input className="input-field" type="password" value={adminCode}
+                  onChange={(e) => setAdminCode(e.target.value)} autoComplete="off"
+                  placeholder="Code from your Library Admin" />
+                <div style={{ marginTop: 8, fontSize: 12, color: C.inkSoft, lineHeight: 1.5 }}>
+                  Admin accounts need the access code. No code? Choose Staff — an admin can promote you later.
+                </div>
+              </>
+            )}
 
             <label className="form-label">PASSWORD</label>
             <div style={{ position: "relative" }}>
