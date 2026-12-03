@@ -89,13 +89,15 @@ app.disable("x-powered-by");
 // `error: e.message` on failure, which for a 500 can be a SQL error naming
 // tables and columns. In the cloud, 5xx bodies get a generic message and the
 // real one goes to the server log only; 4xx messages ("Invalid email address",
-// "Forbidden") are meant for the user and pass through unchanged.
+// "Forbidden") are meant for the user and pass through unchanged. So does 503:
+// it is only ever sent on purpose with a written message ("email is not set up"),
+// while crashes reply 500.
 const IS_PRODUCTION = process.env.NODE_ENV === "production" || Boolean(process.env.RAILWAY_ENVIRONMENT_NAME);
 if (IS_PRODUCTION) {
   app.use((req, res, next) => {
     const json = res.json.bind(res);
     res.json = (body) => {
-      if (res.statusCode >= 500 && body && typeof body === "object" && "error" in body) {
+      if (res.statusCode >= 500 && res.statusCode !== 503 && body && typeof body === "object" && "error" in body) {
         console.error(`[${res.statusCode}] ${req.method} ${req.path}: ${body.error}`);
         body = { ...body, error: "Something went wrong on the server. Please try again." };
       }
@@ -1036,8 +1038,27 @@ app.post("/api/login", async (req, res) => {
   }
 });
 
+// Whether "Forgot password" can work right now. Without SMTP no email can be
+// sent, and the page used to say "check your email" anyway. On the server's own
+// machine the link is shown on screen instead, so it counts as available there.
+// Reveals only that email is or is not set up - no account information.
+function passwordResetAvailable(req) {
+  return smtpConfigured || isLoopbackRequest(req);
+}
+const RESET_UNAVAILABLE_MESSAGE =
+  "Password reset by email is not available yet because email has not been set up on this server. " +
+  "Ask a Library Admin to reset your password from the Users page.";
+
+app.get("/api/password-reset/availability", (req, res) => {
+  res.json({ ok: true, available: passwordResetAvailable(req) });
+});
+
 app.post("/api/password-reset/request", async (req, res) => {
   try {
+    // Same answer for every email address, so this does not reveal accounts.
+    if (!passwordResetAvailable(req)) {
+      return res.status(503).json({ ok: false, code: "EMAIL_UNAVAILABLE", error: RESET_UNAVAILABLE_MESSAGE });
+    }
     const { email } = req.body;
     if (!email) {
       return res.status(400).json({ ok: false, error: "Email is required" });

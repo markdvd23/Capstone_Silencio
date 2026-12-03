@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import libraryBg from "../assets/library-forgot.jpg";
@@ -11,6 +11,18 @@ export default function ForgotPassword() {
   const [fallbackUrl, setFallbackUrl] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  // null while checking. false when the server cannot send email: the page
+  // then says so up front instead of claiming a link was sent.
+  const [available, setAvailable] = useState(null);
+
+  useEffect(() => {
+    let alive = true;
+    api.getPasswordResetAvailability()
+      .then((r) => { if (alive) setAvailable(r.available !== false); })
+      // If the check itself fails, let the user try; the request reports its own error.
+      .catch(() => { if (alive) setAvailable(true); });
+    return () => { alive = false; };
+  }, []);
 
   const handleSend = async () => {
     if (!email) { setError("Please enter your email address."); return; }
@@ -35,6 +47,18 @@ export default function ForgotPassword() {
       <button type="button" className="auth-link" onClick={() => navigate("/")}>Back to sign in</button>
     </p>
   );
+
+  if (available === false) {
+    return (
+      <AuthLayout photo={libraryBg} title="Password reset isn’t available"
+        subtitle="Email hasn’t been set up on this server yet, so reset links can’t be sent.">
+        <div className="auth-hint" style={{ marginTop: 16 }}>
+          Ask a Library Admin to set a new password for you from the Users page.
+        </div>
+        {back}
+      </AuthLayout>
+    );
+  }
 
   if (sent) {
     return (
@@ -65,8 +89,8 @@ export default function ForgotPassword() {
 
       {error && <div className="auth-error" role="alert">{error}</div>}
 
-      <button type="button" className="auth-cta" onClick={handleSend} disabled={loading}>
-        {loading ? "Sending…" : "Send reset link"}
+      <button type="button" className="auth-cta" onClick={handleSend} disabled={loading || available === null}>
+        {loading ? "Sending…" : available === null ? "Checking…" : "Send reset link"}
       </button>
       {back}
     </AuthLayout>

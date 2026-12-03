@@ -193,6 +193,7 @@ export const api = {
     headers: authHeaders(),
     body: JSON.stringify({ outcome, note }),
   }),
+  getPasswordResetAvailability: () => request("/api/password-reset/availability", { method: "GET" }),
   requestPasswordReset: (email) => request("/api/password-reset/request", {
     method: "POST",
     body: JSON.stringify({ email }),
