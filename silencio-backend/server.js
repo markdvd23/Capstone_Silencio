@@ -69,6 +69,16 @@ const CORS_ORIGINS = (process.env.CORS_ORIGINS || "")
   .split(",")
   .map((s) => s.trim().replace(/\/+$/, ""))
   .filter(Boolean);
+// In production an unset CORS_ORIGINS would silently let any website call the
+// API from a signed-in librarian's browser. Refuse to start instead, so a
+// missing variable shows up as a failed deploy rather than an open API.
+if (!CORS_ORIGINS.length && (process.env.NODE_ENV === "production" || process.env.RAILWAY_ENVIRONMENT_NAME)) {
+  console.error(
+    "FATAL: CORS_ORIGINS is not set. In production it must list the dashboard address(es), " +
+    "comma-separated, e.g. CORS_ORIGINS=https://capstone-silencio.vercel.app. Refusing to start."
+  );
+  process.exit(1);
+}
 app.use(cors(CORS_ORIGINS.length ? { origin: CORS_ORIGINS } : undefined));
 // Request bodies are small forms and device batches; cap them so one request
 // cannot make the server buffer megabytes.
