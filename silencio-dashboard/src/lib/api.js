@@ -95,6 +95,10 @@ export const api = {
     headers: authHeaders(),
     body: JSON.stringify({ building_id }),
   }),
+  declineAdminRequest: (id) => request(`/api/users/${id}/admin-request`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  }),
   deleteUser: (id) => request(`/api/users/${id}`, {
     method: "DELETE",
     headers: { Authorization: `Bearer ${session.token()}` },

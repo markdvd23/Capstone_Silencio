@@ -94,6 +94,18 @@ export default function Users() {
     }
   };
 
+  // Self sign-ups that chose Library Admin arrive as Staff with
+  // admin_requested set; approving is the ordinary role change.
+  const handleDeclineAdmin = async (id) => {
+    try {
+      await api.declineAdminRequest(id);
+      load();
+      window.dispatchEvent(new CustomEvent("silencio:admin-refresh"));
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
   const handleBuildingChange = async (id, buildingId) => {
     try {
       const r = await api.setUserBuilding(id, buildingId);
@@ -283,6 +295,7 @@ export default function Users() {
                         <option key={b.id} value={b.id}>{b.name}</option>
                       ))}
                     </select>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
                     <select
                       value={u.role}
                       disabled={isMe}
@@ -298,6 +311,18 @@ export default function Users() {
                       <option value="Staff">Staff</option>
                       <option value="Library Admin">Library Admin</option>
                     </select>
+                    {u.admin_requested && u.role !== "Library Admin" && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                        <span style={{ color: T.amber, fontWeight: 600 }}>Wants admin</span>
+                        <button type="button" className="us-btn" onClick={() => handleRoleChange(u.id, "Library Admin")}
+                          style={{ padding: "3px 9px", borderRadius: 7, fontSize: 12, fontWeight: 600, cursor: "pointer",
+                            background: "transparent", color: T.green, border: `1px solid ${T.green}` }}>Approve</button>
+                        <button type="button" className="us-btn" onClick={() => handleDeclineAdmin(u.id)}
+                          style={{ padding: "3px 9px", borderRadius: 7, fontSize: 12, fontWeight: 600, cursor: "pointer",
+                            background: "transparent", color: T.inkSoft, border: `1px solid ${T.line2}` }}>Decline</button>
+                      </div>
+                    )}
+                    </div>
                     <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 600,
                       color: u.is_active ? T.green : T.inkFaint }}>
                       <span className={u.is_active ? "us-dot" : ""}

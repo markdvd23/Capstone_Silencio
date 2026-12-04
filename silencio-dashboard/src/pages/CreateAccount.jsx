@@ -9,10 +9,9 @@ export default function CreateAccount() {
   const navigate = useNavigate();
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
-  // Staff by default: admin needs the access code, so defaulting to it would
-  // make every ordinary sign-up fail until the user noticed the toggle.
+  // Staff by default: choosing Library Admin only files a request that an
+  // existing admin must approve, so it should be a deliberate choice.
   const [role, setRole] = useState("Staff");
-  const [adminCode, setAdminCode] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [showPw, setShowPw] = useState(false);
@@ -42,19 +41,16 @@ export default function CreateAccount() {
     if (!passwordValid) {
       setError("Password must be at least 10 characters and include uppercase, lowercase, a number, and a symbol."); return;
     }
-    if (role === "Library Admin" && !adminCode.trim()) {
-      setError("Enter the admin access code, or sign up as Staff."); return;
-    }
     if (!agree) {
       setError("Please agree to the acceptable-use policy."); return;
     }
     setError(""); setLoading(true);
     try {
-      await api.signup({
-        full_name: trimmedName, email: normalizedEmail, password, role,
-        ...(role === "Library Admin" ? { admin_code: adminCode.trim() } : {}),
-      });
-      window.dispatchEvent(new CustomEvent("silencio:notify", { detail: { message: "Account created successfully. Please log in.", type: "success" } }));
+      await api.signup({ full_name: trimmedName, email: normalizedEmail, password, role });
+      const message = role === "Library Admin"
+        ? "Account created. Sign in now as Staff; a Library Admin will approve your admin access."
+        : "Account created successfully. Please log in.";
+      window.dispatchEvent(new CustomEvent("silencio:notify", { detail: { message, type: "success" } }));
       navigate("/");
     } catch (e) {
       setError(e.message);
@@ -65,7 +61,7 @@ export default function CreateAccount() {
 
   return (
     <AuthLayout photo={libraryBg} title="Create a librarian account"
-      subtitle="Staff accounts are open. Admin accounts need an access code from a Library Admin.">
+      subtitle="Staff accounts are open. Admin accounts are approved by an existing Library Admin.">
       <label className="form-label" htmlFor="ca-name">Full name</label>
       <input id="ca-name" className="input-field" value={fullName} autoComplete="name"
         onChange={(e) => setFullName(e.target.value)} placeholder="Juan Dela Cruz" />
@@ -82,12 +78,9 @@ export default function CreateAccount() {
       </div>
 
       {role === "Library Admin" && (
-        <>
-          <label className="form-label" htmlFor="ca-code">Admin access code</label>
-          <input id="ca-code" className="input-field" type="password" value={adminCode} autoComplete="off"
-            onChange={(e) => setAdminCode(e.target.value)} placeholder="From your Library Admin" />
-          <div className="auth-hint">No code? Choose Staff — an admin can promote you later.</div>
-        </>
+        <div className="auth-hint">
+          Your account starts as Staff. Admin pages unlock once an existing Library Admin approves your request.
+        </div>
       )}
 
       <label className="form-label" htmlFor="ca-password">Password</label>

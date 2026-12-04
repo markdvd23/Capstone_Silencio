@@ -440,21 +440,6 @@ function startEscalationSweep() {
   console.log(`Escalation engine active: alerts escalate to high priority after ${ESCALATION_AFTER_MINUTES} min unhandled`);
 }
 
-// Admin sign-up code. Both sides are hashed to equal-length digests before
-// timingSafeEqual, so neither the comparison time nor a length mismatch tells
-// a guesser how close they were. Short codes are refused at boot-time use: a
-// guessable code on a public endpoint would be worse than no admin sign-up.
-const ADMIN_SIGNUP_CODE = (process.env.ADMIN_SIGNUP_CODE || "").trim();
-if (ADMIN_SIGNUP_CODE && ADMIN_SIGNUP_CODE.length < 12) {
-  console.warn("ADMIN_SIGNUP_CODE is shorter than 12 characters - admin sign-up stays closed until it is longer.");
-}
-function adminSignupCodeMatches(supplied) {
-  if (!ADMIN_SIGNUP_CODE || ADMIN_SIGNUP_CODE.length < 12) return false;
-  if (typeof supplied !== "string" || !supplied) return false;
-  const digest = (s) => createHash("sha256").update(s).digest();
-  return timingSafeEqual(digest(supplied.trim()), digest(ADMIN_SIGNUP_CODE));
-}
-
 // True only for a request from this machine's own loopback socket. In the
 // cloud the platform proxy's address is never loopback from the app's point of
 // view, and with trust proxy on req.ip is the real visitor; X-Forwarded-For is
@@ -473,7 +458,7 @@ function isLoopbackRequest(req) {
 function logSecurityEvent(req, alertType, details = {}, severity = "medium") {
   const titles = {
     signup_role_escalation_attempt: "Sign-up attempted to claim a privileged role",
-    signup_admin_code_rejected: "Admin sign-up refused: wrong or missing admin access code",
+    signup_admin_requested: "New sign-up asked for Library Admin access (awaiting approval)",
   };
   db.query(
     `INSERT INTO security_alerts (alert_type, severity, title, details, user_email, ip_address)
@@ -582,6 +567,9 @@ async function ensureSettingsSchema() {
 async function ensureNoisePipelineSchema() {
   await db.query(`ALTER TABLE floor_positions ADD COLUMN IF NOT EXISTS node_id VARCHAR(50)`);
   await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS sessions_valid_after TIMESTAMPTZ`);
+  // Set when a self sign-up asked for Library Admin. The account is created as
+  // Staff and stays Staff until an existing admin approves it on the Users page.
+  await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_requested BOOLEAN NOT NULL DEFAULT FALSE`);
   await db.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS recovery_threshold INTEGER NOT NULL DEFAULT 48`);
   await db.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS ma_window_size INTEGER NOT NULL DEFAULT 5`);
   await db.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS sample_interval_ms INTEGER NOT NULL DEFAULT 200`);
@@ -909,7 +897,7 @@ app.get("/api/health", async (req, res) => {
 // Create account
 app.post("/api/signup", async (req, res) => {
   try {
-    const { full_name, email, password, role, admin_code } = req.body;
+    const { full_name, email, password, role } = req.body;
     if (!full_name || !email || !password) {
       return res.status(400).json({ ok: false, error: "Missing required fields" });
     }
@@ -924,30 +912,15 @@ app.post("/api/signup", async (req, res) => {
       return res.status(400).json({ ok: false, error: PASSWORD_RULE_MESSAGE });
     }
 
-    // Self-registration creates Staff unless the applicant proves they were
-    // handed the admin access code. Honouring a bare `role` field let anyone
-    // who could reach this endpoint make themselves "Library Admin" (admins
-    // bypass building scoping), and since the cloud move the endpoint is on
-    // the public internet. The code lives only in ADMIN_SIGNUP_CODE (Railway
-    // variables / local .env); unset means admin sign-up is closed and admins
-    // are made by an existing admin via PATCH /api/users/:id/role. A wrong code
-    // is refused outright rather than downgraded to Staff, so the applicant
-    // learns their admin request failed instead of silently getting less.
-    let safeRole = "Staff";
-    if (role === "Library Admin") {
-      if (!adminSignupCodeMatches(admin_code)) {
-        logSecurityEvent(req, "signup_admin_code_rejected", {
-          email: normalizedEmail,
-          code_supplied: Boolean(admin_code),
-        }, "high");
-        return res.status(403).json({
-          ok: false,
-          error: ADMIN_SIGNUP_CODE
-            ? "Invalid admin access code. Ask your Library Admin for the code, or sign up as Staff."
-            : "Admin sign-up is closed. Sign up as Staff and ask a Library Admin to promote you.",
-        });
-      }
-      safeRole = "Library Admin";
+    // Self-registration always creates Staff. Choosing "Library Admin" only
+    // files a request (admin_requested) that an existing admin approves on the
+    // Users page: the site is on the public internet, so granting admin on the
+    // spot would let anyone with the URL manage every building and user. This
+    // replaced a shared access code (team choice, 3 Dec 2026) - nothing to hand
+    // out or leak, and every new admin is seen by a person first.
+    const adminRequested = role === "Library Admin";
+    if (adminRequested) {
+      logSecurityEvent(req, "signup_admin_requested", { email: normalizedEmail }, "low");
     } else if (role && role !== "Staff") {
       logSecurityEvent(req, "signup_role_escalation_attempt", {
         email: normalizedEmail,
@@ -956,10 +929,10 @@ app.post("/api/signup", async (req, res) => {
     }
     const password_hash = await hashPassword(password);
     const r = await db.query(
-      `INSERT INTO users (full_name, email, password_hash, role)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, full_name, email, role`,
-      [full_name.trim(), normalizedEmail, password_hash, safeRole]
+      `INSERT INTO users (full_name, email, password_hash, role, admin_requested)
+       VALUES ($1, $2, $3, 'Staff', $4)
+       RETURNING id, full_name, email, role, admin_requested`,
+      [full_name.trim(), normalizedEmail, password_hash, adminRequested]
     );
     const user = r.rows[0];
     const token = signToken(user);
@@ -1246,7 +1219,7 @@ app.get("/api/me", async (req, res) => {
   try {
     const claims = requireAuth(req);
     const r = await db.query(
-      `SELECT u.id, u.full_name, u.email, u.role, u.building_id, u.created_at, u.is_active,
+      `SELECT u.id, u.full_name, u.email, u.role, u.building_id, u.created_at, u.is_active, u.admin_requested,
               b.name AS building_name,
               COALESCE(m.enabled, FALSE) AS mfa_enabled
        FROM users u
@@ -2894,8 +2867,8 @@ app.get("/api/users", async (req, res) => {
   try {
     requireAdmin(req);
     const r = await db.query(
-      `SELECT id, full_name, email, role, building_id, is_active, created_at
-       FROM users ORDER BY created_at DESC`
+      `SELECT id, full_name, email, role, building_id, is_active, created_at, admin_requested
+       FROM users ORDER BY admin_requested DESC, created_at DESC`
     );
     res.json({ ok: true, users: r.rows });
   } catch (e) {
@@ -3196,8 +3169,8 @@ app.patch("/api/users/:id/role", async (req, res) => {
     }
     const safeRole = role === "Library Admin" ? "Library Admin" : "Staff";
     const r = await db.query(
-      `UPDATE users SET role = $1 WHERE id = $2
-       RETURNING id, full_name, email, role, is_active`,
+      `UPDATE users SET role = $1, admin_requested = FALSE WHERE id = $2
+       RETURNING id, full_name, email, role, is_active, admin_requested`,
       [safeRole, targetId]
     );
     if (r.rows.length === 0) {
@@ -3208,6 +3181,25 @@ app.patch("/api/users/:id/role", async (req, res) => {
     res.json({ ok: true, user: r.rows[0] });
   } catch (e) {
     res.status(e.code === "FORBIDDEN" ? 403 : 401).json({ ok: false, error: e.message });
+  }
+});
+
+// Decline a pending Library Admin request. The account stays as Staff.
+app.delete("/api/users/:id/admin-request", async (req, res) => {
+  try {
+    const admin = requireAdmin(req);
+    const r = await db.query(
+      `UPDATE users SET admin_requested = FALSE WHERE id = $1
+       RETURNING id, full_name, email, role, is_active, admin_requested`,
+      [parseInt(req.params.id)]
+    );
+    if (r.rows.length === 0) {
+      return res.status(404).json({ ok: false, error: "User not found" });
+    }
+    await recordAdminAction(admin.full_name || admin.email || "Admin", "Declined admin request", `Declined Library Admin request from ${r.rows[0].full_name} (${r.rows[0].email}); account stays Staff`);
+    res.json({ ok: true, user: r.rows[0] });
+  } catch (e) {
+    res.status(errorStatus(e)).json({ ok: false, error: e.message });
   }
 });
 
@@ -3573,9 +3565,6 @@ if (INGEST_API_KEY) {
 } else {
   console.warn("INGEST_API_KEY is not set. /api/noise/readings accepts unauthenticated posts from anyone on the network.");
 }
-console.log(ADMIN_SIGNUP_CODE.length >= 12
-  ? "Admin sign-up: open to holders of ADMIN_SIGNUP_CODE (others are refused and logged)."
-  : "Admin sign-up: closed (ADMIN_SIGNUP_CODE unset). Self sign-up creates Staff only.");
 app.listen(PORT, "0.0.0.0", async () => {
   console.log(`Silencio backend running on port ${PORT}`);
   console.log(CORS_ORIGINS.length
