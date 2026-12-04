@@ -22,8 +22,12 @@
 #include <esp_wifi.h>
 #include <WiFiClientSecure.h>
 #include <time.h>
+#include <WebServer.h>   // phone setup page (a cased coordinator has no USB)
+#include <DNSServer.h>
 #include "secrets.h"
 #include "root_cas.h"
+
+static void runSetupMode(const char* why);
 
 // Cloud backend base URL, e.g. "https://silencio.up.railway.app". Optional in
 // secrets.h; normally set at runtime with `host https://...`. Empty = local mode.
@@ -714,7 +718,11 @@ static void forwardBatch() {
   String body = String("{\"coordinator_id\":\"") + COORDINATOR_ID +
                 "\",\"building_id\":\"" + BUILDING_ID +
                 "\",\"zone\":\"" + ZONE_NAME +
-                "\",\"readings\":" + readings + "}";
+                // Signal and build, so a cased coordinator's health shows on the
+                // dashboard without a serial cable.
+                "\",\"wifi_rssi\":" + String(WiFi.RSSI()) +
+                ",\"firmware\":\"" __DATE__ " " __TIME__ "\"" +
+                ",\"readings\":" + readings + "}";
 
   int code = http.POST(body);
   String reply = (code == 200) ? http.getString() : String();
@@ -841,8 +849,10 @@ static void applyCommand(String raw) {
   String line = raw;
   line.toLowerCase();
 
-  if (line == "help") {
-    Serial.println(F("commands: status | mac | channel | wifi | host | tls | send"));
+  if (line == "setup") {
+    runSetupMode("serial command");   // never returns
+  } else if (line == "help") {
+    Serial.println(F("commands: status | mac | channel | wifi | host | tls | send | setup"));
   } else if (line == "status") {
     printStatus();
   } else if (line == "mac") {
@@ -989,10 +999,178 @@ static void handleSerial() {
   }
 }
 
+// ---- Setup mode: Wi-Fi from a phone ----
+//
+// Same idea as the table unit's: the coordinator becomes its own Wi-Fi network,
+// "Silencio-<coordinator id>", and any page a phone opens on it is the setup
+// page - choose the network, type the password, save. Opened by three quick
+// power cycles, the `setup` serial command, or on its own when no network has
+// joined for SETUP_AUTO_AFTER_MS (a coordinator without Wi-Fi does nothing
+// useful, and a cased one cannot be reached any other way). Ends by restarting.
+#ifndef SETUP_AP_PASSWORD
+#define SETUP_AP_PASSWORD "silencio-setup"   // override in secrets.h; 8+ characters
+#endif
+#ifndef STATUS_LED_PIN
+#define STATUS_LED_PIN 2                     // the DevKit's on-board blue LED
+#endif
+static const uint32_t BOOT_WINDOW_MS = 10000;
+static const uint8_t BOOTS_FOR_SETUP = 3;
+static const uint32_t SETUP_TIMEOUT_MS = 10UL * 60UL * 1000UL;
+static const uint32_t SETUP_AUTO_AFTER_MS = 3UL * 60UL * 1000UL;
+
+static String htmlEscape(const String& in) {
+  String out;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '&') out += "&amp;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+static void runSetupMode(const char* why) {
+  Serial.printf("SETUP MODE (%s): join Wi-Fi \"Silencio-%s\" from a phone\n", why, COORDINATOR_ID);
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA);
+  String apName = String("Silencio-") + COORDINATOR_ID;
+  WiFi.softAP(apName.c_str(), SETUP_AP_PASSWORD);
+  IPAddress apIp = WiFi.softAPIP();
+  pinMode(STATUS_LED_PIN, OUTPUT);
+
+  DNSServer dns;
+  dns.start(53, "*", apIp);
+  WebServer web(80);
+  bool saved = false;
+  String savedName;
+
+  web.on("/", HTTP_GET, [&]() {
+    int n = WiFi.scanNetworks();
+    String page;
+    page.reserve(3500);
+    page += "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>Silencio setup</title><style>body{font-family:sans-serif;margin:20px;max-width:420px}"
+            "input,select,button{font-size:17px;width:100%;padding:9px;margin:6px 0 14px;box-sizing:border-box}"
+            "button{background:#1d4ed8;color:#fff;border:0;border-radius:8px}.k{color:#666;font-size:14px}</style>";
+    page += "<h2>Silencio coordinator</h2><p class=k>";
+    page += COORDINATOR_ID;
+    page += " &middot; firmware built " __DATE__ "<br>Server: ";
+    page += htmlEscape(cloudMode() ? cloudUrl : String("local network"));
+    page += "</p><p><b>Tables heard in the last minute:</b> ";
+    bool any = false;
+    for (int i = 0; i < MAX_NODES; i++) {
+      if (!slots[i].used || millis() - slots[i].receivedAt > 60000) continue;
+      page += htmlEscape(slots[i].packet.table_name);
+      page += " ";
+      any = true;
+    }
+    if (!any) page += "none yet";
+    page += "</p><h3>Wi-Fi network (needs internet)</h3><form method=post action=/save>"
+            "<label>Network (2.4 GHz only)</label><select name=pick>";
+    for (int i = 0; i < n; i++) {
+      String e = htmlEscape(WiFi.SSID(i));
+      if (!e.length()) continue;
+      page += "<option value=\"" + e + "\">" + e + " (" + String(WiFi.RSSI(i)) + " dBm, ch " +
+              String(WiFi.channel(i)) + ")</option>";
+    }
+    page += "<option value=''>Other (type below)</option></select>"
+            "<label>Or type the name</label><input name=ssid maxlength=32 autocomplete=off>"
+            "<label>Password</label><input name=pass type=password maxlength=64>"
+            "<button>Save and restart</button></form>"
+            "<p class=k>Table units find the coordinator by itself on the new channel; "
+            "give them the same network too (their own setup page) so they rejoin quickly.</p>"
+            "<p class=k>Saved networks: ";
+    for (uint8_t i = 0; i < MAX_SAVED; i++) {
+      if (!savedSsid(i).length()) continue;
+      page += htmlEscape(savedSsid(i)) + "; ";
+    }
+    page += "</p>";
+    WiFi.scanDelete();
+    web.send(200, "text/html", page);
+  });
+
+  web.on("/save", HTTP_POST, [&]() {
+    String ssid = web.arg("ssid");
+    ssid.trim();
+    if (!ssid.length()) ssid = web.arg("pick");
+    String pass = web.arg("pass");
+    if (!ssid.length() || ssid.length() > 32 || pass.length() > 64 ||
+        (pass.length() > 0 && pass.length() < 8)) {
+      web.send(400, "text/html", "<meta name=viewport content='width=device-width'>"
+               "<p>Check the network name, and that the password is 8 to 64 characters "
+               "(or empty for an open network). <a href=/>Back</a></p>");
+      return;
+    }
+    addSaved(ssid, pass);
+    saved = true;
+    savedName = ssid;
+    web.send(200, "text/html", "<meta name=viewport content='width=device-width'><h3>Saved</h3>"
+             "<p>The coordinator restarts now and joins " + htmlEscape(ssid) + ".</p>");
+  });
+
+  web.onNotFound([&]() {
+    web.sendHeader("Location", String("http://") + apIp.toString() + "/");
+    web.send(302, "text/plain", "");
+  });
+  web.begin();
+
+  uint32_t started = millis();
+  uint32_t savedAt = 0;
+  uint32_t lastNote = millis();
+  while (millis() - started < SETUP_TIMEOUT_MS) {
+    dns.processNextRequest();
+    web.handleClient();
+    if (millis() - lastNote > 15000) {
+      lastNote = millis();
+      Serial.printf("setup mode: waiting for a phone on \"Silencio-%s\" (%lus left)\n", COORDINATOR_ID,
+                    (unsigned long)((SETUP_TIMEOUT_MS - (millis() - started)) / 1000));
+    }
+    digitalWrite(STATUS_LED_PIN, (millis() % 500) < 250 ? HIGH : LOW);   // fast blink = setup
+    if (saved && !savedAt) {
+      savedAt = millis();
+      Serial.printf("setup: saved \"%s\", restarting\n", savedName.c_str());
+    }
+    if (savedAt && millis() - savedAt > 2500) break;
+    delay(5);
+  }
+  if (!saved) Serial.println(F("setup: timed out, restarting"));
+  ESP.restart();
+}
+
+static bool quickBootsSaySetup() {
+  // Only a real power-on counts, not a crash, brown-out, watchdog, software
+  // restart or the reset a serial port or flasher gives (see the table unit).
+  if (esp_reset_reason() != ESP_RST_POWERON) {
+    if (prefs.getUChar("boots", 0)) prefs.putUChar("boots", 0);
+    return false;
+  }
+  uint8_t count = prefs.getUChar("boots", 0) + 1;
+  bool enter = count >= BOOTS_FOR_SETUP;
+  prefs.putUChar("boots", enter ? 0 : count);
+  return enter;
+}
+
+// Clears the quick-boot count once up for BOOT_WINDOW_MS, and opens setup mode
+// if Wi-Fi has not joined for SETUP_AUTO_AFTER_MS since start.
+static void setupModeWatch() {
+  static bool cleared = false;
+  if (!cleared && millis() >= BOOT_WINDOW_MS) {
+    cleared = true;
+    prefs.putUChar("boots", 0);
+  }
+  static bool everJoined = false;
+  if (WiFi.status() == WL_CONNECTED) everJoined = true;
+  if (!everJoined && millis() > SETUP_AUTO_AFTER_MS) runSetupMode("no Wi-Fi for 3 min");
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
   prefs.begin("silencio", false);
+  loadSaved();
+  if (quickBootsSaySetup()) runSetupMode("3 quick power cycles");   // never returns
   Serial.println();
   Serial.println(F("SILENCIO zone coordinator"));
   Serial.printf("id=%s building=%s zone=%s\n", COORDINATOR_ID, BUILDING_ID, ZONE_NAME);
@@ -1130,6 +1308,7 @@ static void retryWifiIfDown() {
 
 void loop() {
   handleSerial();
+  setupModeWatch();
 
   uint32_t now = millis();
 

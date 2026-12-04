@@ -6,6 +6,8 @@ extern "C" {
 #include <user_interface.h>   // wifi_set_channel, for following the coordinator
 }
 #include <EEPROM.h>
+#include <ESP8266WebServer.h>   // phone setup page (cased units have no USB)
+#include <DNSServer.h>
 #include <algorithm>
 
 // Wi-Fi credentials, backend address, API key and node identity.
@@ -16,6 +18,7 @@ extern "C" {
 // credentials can arrive over serial long after the build.
 static bool networkEnabled();
 static void connectBestKnown();
+static void runSetupMode();
 
 // No battery reporting, deliberately.
 //
@@ -134,7 +137,17 @@ struct WifiList {
 };
 static const uint32_t WIFI_LIST_MAGIC = 0x534C574Cu;
 static const int WIFI_LIST_EEPROM_ADDR = WIFI_EEPROM_ADDR + sizeof(WifiCfg);
-static const int EEPROM_SIZE = WIFI_LIST_EEPROM_ADDR + sizeof(WifiList);
+// Quick power-cycle counter, for opening the phone setup page on a cased unit
+// that has no button and no USB: switch it off and on three times, each within
+// BOOT_WINDOW_MS of the last start. Kept in EEPROM because RTC memory does not
+// survive a power switch.
+struct BootCount {
+  uint32_t magic;
+  uint8_t count;
+};
+static const uint32_t BOOT_COUNT_MAGIC = 0x534C4243u;   // "SLBC"
+static const int BOOT_COUNT_EEPROM_ADDR = WIFI_LIST_EEPROM_ADDR + sizeof(WifiList);
+static const int EEPROM_SIZE = BOOT_COUNT_EEPROM_ADDR + sizeof(BootCount);
 
 struct KnownNet { const char* ssid; const char* pass; };
 #ifndef WIFI_NETWORKS
@@ -308,7 +321,9 @@ static const char* ledStateName(uint8_t s) {
 // unambiguously as "you are too loud". Blinking is kept for escalation alone,
 // so the one state that really does need attention - loud AND unhandled - now
 // stands apart from the ordinary one rather than being a faster copy of it.
+static bool startupShowActive();
 static void driveLed() {
+  if (startupShowActive()) return;   // the start-up light owns the LEDs for a moment
   const uint32_t now = millis();
   uint8_t state = ledState;
   if (state != LED_NORMAL && lastLedCommandAt &&
@@ -1177,7 +1192,10 @@ static void applyCommand(String line) {
     Serial.println(F("          led <normal|warning|violation|escalation|snoozed>"));
     Serial.println(F("          host [<ip>|auto]   where the server is"));
     Serial.println(F("          channel [<1-13>|auto]   ESP-NOW channel (normally automatic)"));
+    Serial.println(F("          setup   phone setup page (also: power-cycle 3x quickly)"));
     Serial.println(F("label classes: speech impact repeated_impact quiet equipment other"));
+  } else if (lower == F("setup")) {
+    runSetupMode();   // never returns
   } else if (lower == F("channel") || lower.startsWith(F("channel "))) {
     String arg = lower.substring(7);
     arg.trim();
@@ -1476,6 +1494,235 @@ static void handleSerial() {
   }
 }
 
+// ---- Setup mode: Wi-Fi from a phone ----
+//
+// A unit in its casing runs on battery with no USB, so the `wifi` serial
+// command is out of reach. Setup mode makes the unit its own Wi-Fi network,
+// "Silencio-<table>". Join it from a phone and the page opens by itself (any
+// address leads to it): pick the network, type the password, save. It also
+// shows the microphone's resting level, the wiring check the `check` command
+// gives on the bench. Sensing stops while it runs; it ends by restarting, after
+// a save or after SETUP_TIMEOUT_MS.
+//
+// Opened by three quick power cycles, or the `setup` serial command.
+#ifndef SETUP_AP_PASSWORD
+#define SETUP_AP_PASSWORD "silencio-setup"   // override in secrets.h; 8+ characters
+#endif
+static const uint32_t BOOT_WINDOW_MS = 10000;
+static const uint8_t BOOTS_FOR_SETUP = 3;
+static const uint32_t SETUP_TIMEOUT_MS = 10UL * 60UL * 1000UL;
+
+static String htmlEscape(const String& in) {
+  String out;
+  out.reserve(in.length() + 8);
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '<') out += F("&lt;");
+    else if (c == '>') out += F("&gt;");
+    else if (c == '&') out += F("&amp;");
+    else if (c == '"') out += F("&quot;");
+    else out += c;
+  }
+  return out;
+}
+
+// Plain-language verdict on the resting level, as in `check`, but with the
+// range that actually separates a good MAX9814 (~400) from the faults seen on
+// the bench: ~805 OUT wired by position, ~2 unpowered, 8-16 loose A0.
+static const char* micVerdict(float mean) {
+  if (mean < 30) return "NOT OK - mic has no power or OUT is not on A0";
+  if (mean > 700) return "NOT OK - OUT is on the wrong pin";
+  if (mean < 300 || mean > 500) return "CHECK - unusual level, look at the A0 and 3V wires";
+  return "OK";
+}
+
+static void runSetupMode() {
+  Serial.println(F("SETUP MODE: join Wi-Fi \"Silencio-" TABLE_NAME "\" from a phone"));
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA);
+  String apName = String(F("Silencio-")) + TABLE_NAME;
+  WiFi.softAP(apName.c_str(), SETUP_AP_PASSWORD);
+  IPAddress apIp = WiFi.softAPIP();
+
+  DNSServer dns;
+  dns.start(53, "*", apIp);
+  ESP8266WebServer web(80);
+  bool saved = false;
+  String savedSsid;
+
+  web.on("/", HTTP_GET, [&]() {
+    BurstStats st = readBurst();
+    int n = WiFi.scanNetworks();
+    String page;
+    page.reserve(3000);
+    page += F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+              "<title>Silencio setup</title><style>body{font-family:sans-serif;margin:20px;max-width:420px}"
+              "input,select,button{font-size:17px;width:100%;padding:9px;margin:6px 0 14px;box-sizing:border-box}"
+              "button{background:#1d4ed8;color:#fff;border:0;border-radius:8px}.k{color:#666;font-size:14px}</style>");
+    page += F("<h2>Silencio ");
+    page += TABLE_NAME;
+    page += F("</h2><p class=k>Node ");
+    page += NODE_ID;
+    page += F(" &middot; firmware built " __DATE__ "</p><p><b>Microphone:</b> resting level ");
+    page += String(st.mean, 0);
+    page += F(" &rarr; ");
+    page += micVerdict(st.mean);
+    page += F("<br><span class=k>Good is about 400. Reload to measure again.</span></p>");
+    page += F("<h3>Wi-Fi network</h3><form method=post action=/save><label>Network (2.4 GHz only)</label><select name=pick>");
+    for (int i = 0; i < n; i++) {
+      String e = htmlEscape(WiFi.SSID(i));
+      if (!e.length()) continue;
+      page += F("<option value=\"");
+      page += e;
+      page += F("\">");
+      page += e;
+      page += F(" (");
+      page += WiFi.RSSI(i);
+      page += F(" dBm)</option>");
+    }
+    page += F("<option value=''>Other (type below)</option></select>"
+              "<label>Or type the name</label><input name=ssid maxlength=32 autocomplete=off>"
+              "<label>Password</label><input name=pass type=password maxlength=64>"
+              "<button>Save and restart</button></form><p class=k>Saved networks: ");
+    for (uint8_t i = 0; i < MAX_SAVED; i++) {
+      if (!wifiList.net[i].ssid[0]) continue;
+      page += htmlEscape(wifiList.net[i].ssid);
+      page += F("; ");
+    }
+    page += F("</p>");
+    WiFi.scanDelete();
+    web.send(200, F("text/html"), page);
+  });
+
+  web.on("/save", HTTP_POST, [&]() {
+    String ssid = web.arg("ssid");
+    ssid.trim();
+    if (!ssid.length()) ssid = web.arg("pick");
+    String pass = web.arg("pass");
+    if (!ssid.length() || ssid.length() > 32 || pass.length() > 64 ||
+        (pass.length() > 0 && pass.length() < 8)) {
+      web.send(400, F("text/html"), F("<meta name=viewport content='width=device-width'>"
+               "<p>Check the network name, and that the password is 8 to 64 characters "
+               "(or empty for an open network). <a href=/>Back</a></p>"));
+      return;
+    }
+    addSaved(ssid.c_str(), pass.c_str());
+    saved = true;
+    savedSsid = ssid;
+    web.send(200, F("text/html"), String(F("<meta name=viewport content='width=device-width'>"
+             "<h3>Saved</h3><p>The unit restarts now and joins ")) + htmlEscape(ssid) +
+             F(". Its three LEDs sweep once when it has found the coordinator.</p>"));
+  });
+
+  // Phones probe fixed addresses to detect a sign-in page; send them all here.
+  web.onNotFound([&]() {
+    web.sendHeader(F("Location"), String(F("http://")) + apIp.toString() + "/");
+    web.send(302, F("text/plain"), "");
+  });
+  web.begin();
+
+  uint32_t started = millis();
+  uint32_t savedAt = 0;
+  uint32_t lastNote = millis();
+  while (millis() - started < SETUP_TIMEOUT_MS) {
+    dns.processNextRequest();
+    web.handleClient();
+    // Say so now and then, so a unit found "silent" on the bench explains itself.
+    if (millis() - lastNote > 15000) {
+      lastNote = millis();
+      Serial.printf("setup mode: waiting for a phone on \"Silencio-%s\" (%lus left)\n", TABLE_NAME,
+                    (unsigned long)((SETUP_TIMEOUT_MS - (millis() - started)) / 1000));
+    }
+    // Chase across the LEDs: unmistakably "not monitoring right now".
+    uint8_t step = (millis() / 250) % 3;
+    const uint8_t ON = RGB_COMMON_ANODE ? LOW : HIGH, OFF = RGB_COMMON_ANODE ? HIGH : LOW;
+    digitalWrite(EXT_LED_PIN, step == 0 ? ON : OFF);
+    digitalWrite(RGB_GREEN_PIN, step == 1 ? ON : OFF);
+    digitalWrite(RGB_BLUE_PIN, step == 2 ? ON : OFF);
+    if (saved && !savedAt) {
+      savedAt = millis();
+      Serial.printf("setup: saved \"%s\", restarting\n", savedSsid.c_str());
+    }
+    if (savedAt && millis() - savedAt > 2500) break;   // let the reply reach the phone
+    delay(5);
+  }
+  if (!saved) Serial.println(F("setup: timed out, restarting"));
+  ESP.restart();
+}
+
+// Counts quick restarts; true when this boot completes the third in a row.
+// Cleared once the unit has been up for BOOT_WINDOW_MS (see loop).
+static bool quickBootsSaySetup() {
+  BootCount bc;
+  EEPROM.get(BOOT_COUNT_EEPROM_ADDR, bc);
+  if (bc.magic != BOOT_COUNT_MAGIC) bc.count = 0;
+  bc.magic = BOOT_COUNT_MAGIC;
+  // Only a real power-on counts. A crash, watchdog or software restart, or the
+  // reset a serial port or flasher gives, must not add up to setup mode: on 4
+  // Dec 2026 T-01 went silent mid-test in what looked like setup mode, which
+  // waits quietly for ten minutes - the worst way for a cased unit to fail.
+  if (ESP.getResetInfoPtr()->reason != REASON_DEFAULT_RST) {
+    if (bc.count) { bc.count = 0; EEPROM.put(BOOT_COUNT_EEPROM_ADDR, bc); EEPROM.commit(); }
+    return false;
+  }
+  bc.count = bc.count + 1;
+  bool enter = bc.count >= BOOTS_FOR_SETUP;
+  if (enter) bc.count = 0;
+  EEPROM.put(BOOT_COUNT_EEPROM_ADDR, bc);
+  EEPROM.commit();
+  return enter;
+}
+
+static void clearBootCountOnce() {
+  static bool done = false;
+  if (done || millis() < BOOT_WINDOW_MS) return;
+  done = true;
+  BootCount bc = { BOOT_COUNT_MAGIC, 0 };
+  EEPROM.put(BOOT_COUNT_EEPROM_ADDR, bc);
+  EEPROM.commit();
+}
+
+// ---- Start-up light: is it working, without a laptop ----
+//
+// Shown once after power-on so whoever switched the unit on can tell, with the
+// casing closed, whether it reached the coordinator: a sweep across the LEDs
+// (green blinks on an RGB unit) for yes, three slow blinks of all of them (red
+// on RGB) for no. Over within seconds, before anyone is studying at the table.
+static const uint32_t STARTUP_VERDICT_BY_MS = 60000;
+static uint32_t showStartedAt = 0;
+static uint8_t showKind = 0;          // 0 none, 1 ok, 2 problem
+
+static void startupShow() {
+  if (!showKind) {
+    static bool decided = false;
+    if (decided) return;
+    if (coordinatorAlive()) { showKind = 1; }
+    else if (millis() > STARTUP_VERDICT_BY_MS) { showKind = 2; }
+    else return;
+    decided = true;
+    showStartedAt = millis();
+    Serial.println(showKind == 1 ? F("start-up check: coordinator found (LEDs sweep)")
+                                 : F("start-up check: coordinator NOT found (LEDs blink 3x slowly)"));
+  }
+  uint32_t t = millis() - showStartedAt;
+  const uint32_t len = showKind == 1 ? 1800 : 2400;
+  if (t >= len) { showKind = 0; showStartedAt = 0; return; }
+  const uint8_t ON = RGB_COMMON_ANODE ? LOW : HIGH, OFF = RGB_COMMON_ANODE ? HIGH : LOW;
+  bool a = false, b = false, c = false;
+#if RED_LED_BAR
+  if (showKind == 1) { uint8_t i = (t / 150) % 3; a = i == 0; b = i == 1; c = i == 2; }
+  else { a = b = c = (t % 800) < 400; }
+#else
+  if (showKind == 1) b = (t % 600) < 300;     // green blinks
+  else a = (t % 800) < 400;                   // red blinks
+#endif
+  digitalWrite(EXT_LED_PIN, a ? ON : OFF);
+  digitalWrite(RGB_GREEN_PIN, b ? ON : OFF);
+  digitalWrite(RGB_BLUE_PIN, c ? ON : OFF);
+}
+
+static bool startupShowActive() { return showKind != 0; }
+
 void setup() {
   Serial.begin(115200);
   delay(100);
@@ -1491,6 +1738,7 @@ void setup() {
   loadCalib();
   loadHostCfg();
   loadWifiCfg();
+  if (quickBootsSaySetup()) runSetupMode();   // never returns
   Serial.println();
   Serial.println(F("SILENCIO table unit"));
   Serial.printf("node=%s table=%s building=%s\n", NODE_ID, TABLE_NAME, BUILDING_ID);
@@ -1571,6 +1819,8 @@ static void recalcLocalTrigger() {
 
 void loop() {
   handleSerial();
+  clearBootCountOnce();
+  startupShow();
   driveLed();
   followCoordinator();
 

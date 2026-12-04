@@ -32,3 +32,9 @@
 #define COORDINATOR_ID  "CO-B1-SILENT"
 #define BUILDING_ID     "B1"
 #define ZONE_NAME       "Silent Study"
+
+// Password for the unit's own setup Wi-Fi ("Silencio-<name>"), opened by three
+// quick power cycles or the `setup` serial command. 8+ characters. Without this
+// line the firmware uses "silencio-setup", which is public in this repo, so set
+// your own before the units go into their casings.
+// #define SETUP_AP_PASSWORD "choose-your-own"

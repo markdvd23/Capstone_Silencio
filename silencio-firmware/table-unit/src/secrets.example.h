@@ -37,3 +37,9 @@
 // MAC address of this zone's ESP32 coordinator. Run `mac` on the coordinator's
 // serial console to get it. All zeros = no coordinator, post directly over Wi-Fi.
 #define COORDINATOR_MAC { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
+
+// Password for the unit's own setup Wi-Fi ("Silencio-<name>"), opened by three
+// quick power cycles or the `setup` serial command. 8+ characters. Without this
+// line the firmware uses "silencio-setup", which is public in this repo, so set
+// your own before the units go into their casings.
+// #define SETUP_AP_PASSWORD "choose-your-own"
