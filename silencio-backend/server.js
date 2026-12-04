@@ -599,6 +599,10 @@ async function ensureNoisePipelineSchema() {
     )
   `);
   await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS coordinator_id VARCHAR(50)`);
+  // Reported by the coordinator with each batch, so a cased unit's link
+  // quality and build show on the dashboard without a serial cable.
+  await db.query(`ALTER TABLE coordinators ADD COLUMN IF NOT EXISTS wifi_rssi INTEGER`);
+  await db.query(`ALTER TABLE coordinators ADD COLUMN IF NOT EXISTS firmware VARCHAR(40)`);
   await db.query(`CREATE INDEX IF NOT EXISTS devices_coordinator_idx ON devices(coordinator_id)`);
 
   // Ground truth. A node records a second of sound and the person holding it
@@ -830,6 +834,9 @@ async function ensureNoisePipelineSchema() {
   `);
 
   await db.query(`CREATE INDEX IF NOT EXISTS noise_readings_node_idx ON noise_readings(node_id)`);
+  // For the per-table health figures (last 5 minutes per node) on the Devices
+  // page. CONCURRENTLY so building it on a live database does not stall ingest.
+  await db.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS noise_readings_node_time_idx ON noise_readings(node_id, created_at)`);
   await db.query(`CREATE INDEX IF NOT EXISTS noise_readings_building_idx ON noise_readings(building_id)`);
   await db.query(`CREATE INDEX IF NOT EXISTS noise_violations_node_idx ON noise_violations(node_id)`);
   await db.query(`CREATE INDEX IF NOT EXISTS noise_violations_building_idx ON noise_violations(building_id)`);
@@ -2021,7 +2028,7 @@ app.post("/api/noise/readings", requireIngestKey, async (req, res) => {
 // independently and reported on separately.
 app.post("/api/noise/readings/batch", requireIngestKey, async (req, res) => {
   try {
-    const { coordinator_id, building_id, zone, readings } = req.body || {};
+    const { coordinator_id, building_id, zone, readings, wifi_rssi, firmware } = req.body || {};
     if (!Array.isArray(readings) || readings.length === 0) {
       return res.status(400).json({ ok: false, error: "readings must be a non-empty array" });
     }
@@ -2031,13 +2038,17 @@ app.post("/api/noise/readings/batch", requireIngestKey, async (req, res) => {
 
     if (coordinator_id) {
       await db.query(
-        `INSERT INTO coordinators (coordinator_id, building_id, zone, last_seen, online)
-         VALUES ($1, $2, $3, NOW(), TRUE)
+        `INSERT INTO coordinators (coordinator_id, building_id, zone, last_seen, online, wifi_rssi, firmware)
+         VALUES ($1, $2, $3, NOW(), TRUE, $4, $5)
          ON CONFLICT (coordinator_id) DO UPDATE SET
            building_id = COALESCE(EXCLUDED.building_id, coordinators.building_id),
            zone = COALESCE(EXCLUDED.zone, coordinators.zone),
+           wifi_rssi = COALESCE(EXCLUDED.wifi_rssi, coordinators.wifi_rssi),
+           firmware = COALESCE(EXCLUDED.firmware, coordinators.firmware),
            last_seen = NOW(), online = TRUE`,
-        [coordinator_id, building_id || null, zone || null]
+        [coordinator_id, building_id || null, zone || null,
+         Number.isInteger(wifi_rssi) && wifi_rssi < 0 && wifi_rssi > -120 ? wifi_rssi : null,
+         typeof firmware === "string" ? firmware.slice(0, 40) : null]
       );
     }
 
@@ -2342,13 +2353,13 @@ app.get("/api/coordinators", async (req, res) => {
     if (allowed !== null && requested) requireBuildingAccess(claims, requested);
 
     const r = await db.query(
-      `SELECT c.coordinator_id, c.building_id, c.zone, c.online, c.last_seen,
+      `SELECT c.coordinator_id, c.building_id, c.zone, c.online, c.last_seen, c.wifi_rssi, c.firmware,
               COUNT(d.node_id)::int AS tables,
               COUNT(d.node_id) FILTER (WHERE d.online)::int AS tables_online
        FROM coordinators c
        LEFT JOIN devices d ON d.coordinator_id = c.coordinator_id
        ${buildingId ? "WHERE c.building_id = $1" : ""}
-       GROUP BY c.coordinator_id, c.building_id, c.zone, c.online, c.last_seen
+       GROUP BY c.coordinator_id, c.building_id, c.zone, c.online, c.last_seen, c.wifi_rssi, c.firmware
        ORDER BY c.building_id, c.zone`,
       buildingId ? [buildingId] : []
     );
@@ -2363,6 +2374,8 @@ app.get("/api/coordinators", async (req, res) => {
         lastSeen: row.last_seen,
         tables: row.tables,
         tablesOnline: row.tables_online,
+        wifiRssi: row.wifi_rssi,
+        firmware: row.firmware,
         // What a librarian actually needs to know when this goes red.
         impact: row.online ? null : `${row.tables} table${row.tables === 1 ? "" : "s"} offline`,
       })),
@@ -2941,6 +2954,14 @@ app.get("/api/devices", async (req, res) => {
                                  - d.power_on_at)::int AS run_seconds,
               (SELECT r.seconds FROM device_power_runs r WHERE r.node_id = d.node_id
                ORDER BY r.ended_at DESC LIMIT 1) AS last_run_seconds,
+              -- Health over the last 5 minutes, for units nobody can plug a
+              -- laptop into: how many readings arrived, and whether the mic
+              -- varies at all (a stuck or unpowered mic barely moves; see
+              -- tools/sensor-check.mjs, same threshold).
+              (SELECT COUNT(*)::int FROM noise_readings h
+               WHERE h.node_id = d.node_id AND h.created_at > NOW() - INTERVAL '5 minutes') AS readings_5m,
+              (SELECT ROUND(STDDEV(h.raw_adc)::numeric, 1) FROM noise_readings h
+               WHERE h.node_id = d.node_id AND h.created_at > NOW() - INTERVAL '5 minutes') AS raw_sd_5m,
               f.name AS floor_name, f.level AS floor_level,
               COUNT(n.id)::int AS readings
        FROM devices d

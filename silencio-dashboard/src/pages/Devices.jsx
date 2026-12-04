@@ -7,6 +7,29 @@ import { fmtLastSeen, fmtDuration } from "../lib/format";
 import ZoneCoordinators from "../components/ZoneCoordinators";
 import { api } from "../lib/api";
 
+// A cased, battery-powered unit has no serial cable, so this line is the only
+// sign of how well it is working. Link = share of the readings it should have
+// sent in the last 5 minutes (one every ~1.1 s) that reached the server; Mic =
+// whether the values move at all (a stuck or unpowered mic barely does).
+const EXPECTED_READINGS_5M = 270;
+function DeviceHealth({ n }) {
+  if (n.disabled || !n.online || !n.readings_5m) return null;
+  const link = Math.min(100, Math.round((100 * n.readings_5m) / EXPECTED_READINGS_5M));
+  const linkColor = link >= 70 ? T.green : link >= 40 ? T.yellow : T.red;
+  const sd = n.raw_sd_5m == null ? null : Number(n.raw_sd_5m);
+  const micStuck = sd !== null && n.readings_5m >= 30 && sd < 5;
+  return (
+    <span style={{ display: "block", fontSize: 11, fontWeight: 400, marginTop: 2, color: T.inkFaint }}
+      title="Last 5 minutes. Link: readings that reached the server. Mic: whether the sound level varies.">
+      link <span style={{ color: linkColor, fontWeight: 600 }}>{link}%</span>
+      {" · "}mic{" "}
+      <span style={{ color: micStuck ? T.red : T.green, fontWeight: 600 }}>
+        {micStuck ? "stuck - check wiring" : "OK"}
+      </span>
+    </span>
+  );
+}
+
 export default function Devices() {
   const { building, buildings, loading: buildingsLoading } = useBuilding();
   const [devices, setDevices] = useState([]);
@@ -346,6 +369,7 @@ export default function Devices() {
                   </span>
                   <span style={{ fontSize: 13, fontWeight: 600, color: n.readings > 0 ? T.ink : T.inkFaint }}>
                     {n.readings > 0 ? Number(n.readings).toLocaleString() : "never reported"}
+                    <DeviceHealth n={n} />
                   </span>
                   <span style={{ color: T.inkSoft, fontSize: 13 }}>{fmtLastSeen(n.last_seen)}</span>
                   <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 600, color: n.disabled ? T.yellow : n.online ? T.green : T.inkFaint }}>

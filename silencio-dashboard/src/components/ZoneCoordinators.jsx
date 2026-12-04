@@ -95,6 +95,13 @@ export default function ZoneCoordinators({ buildingId }) {
                 {c.tables} table{c.tables === 1 ? "" : "s"}
                 {c.online && <> · {c.tablesOnline} reporting</>}
                 {" · "}last seen {fmtLastSeen(c.lastSeen)}
+                {/* Reported with each batch; the only view of a cased unit's link. */}
+                {c.online && c.wifiRssi != null && (
+                  <> · Wi-Fi <span style={{ fontWeight: 600, color: c.wifiRssi >= -67 ? T.green : c.wifiRssi >= -78 ? T.yellow : T.red }}>
+                    {c.wifiRssi >= -67 ? "good" : c.wifiRssi >= -78 ? "fair" : "weak"}
+                  </span> ({c.wifiRssi} dBm)</>
+                )}
+                {c.firmware && <> · firmware {c.firmware}</>}
               </div>
 
               {/* The reason this component exists: name the real fault. */}
