@@ -123,7 +123,16 @@ Windows one-click: double-click `Start-Demo.bat`. It never starts a second copy.
 
 Device serial commands (no reflash needed): `wifi "SSID" password`, `wifi clear`,
 `host <ip>` / `host` / `host auto`, `show`, `check`, `scan`, `led <state>`,
-`offset <x>` / `gain <x>` (node, display only), `mac`, `status`, `channel`, `help`.
+`offset <x>` / `gain <x>` (node, display only), `mac`, `status`, `channel`, `setup`, `help`.
+
+**Cased units (no USB):** switch a unit off and on 3 times, each within 10 s, and it
+becomes its own Wi-Fi `Silencio-<table or coordinator id>` (password `SETUP_AP_PASSWORD`
+from secrets.h, default `silencio-setup`). The page that opens on a phone sets the
+Wi-Fi network and shows the mic's resting level. Only real power-ons count, not
+crashes or serial resets. The coordinator also opens it by itself after 3 min with
+no Wi-Fi. After power-on, T-01's LEDs sweep once (coordinator found) or blink 3×
+slowly (not found). Health per table (link %, mic stuck) and the coordinator's
+Wi-Fi signal are on the dashboard's Devices page.
 
 ## Conventions
 

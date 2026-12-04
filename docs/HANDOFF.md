@@ -96,6 +96,12 @@ this was written.
   all moving together. The manuscript's LED description (Figures 1–2, LED states)
   still says one RGB LED — update it in Google Drive.
 - T-02 has not been flashed with this firmware yet.
+- Cordless prep (4 Dec 2026): phone Wi-Fi setup page on table units and the
+  coordinator (3 quick power-ons, `setup` command, or coordinator auto after 3 min
+  without Wi-Fi), start-up LED check, and a Devices-page health line (link %, mic
+  stuck, coordinator Wi-Fi signal and firmware). Set your own `SETUP_AP_PASSWORD`
+  in both secrets.h before casing. Still open: firmware updates over Wi-Fi
+  (coordinator flash is 78 % full), battery % (needs ADS1115).
 - Battery: run time is now measured by the server (`device_power_runs`, Devices page,
   `tools/battery-runs.mjs`). Battery % would need an ADS1115 (the mic uses A0).
 
