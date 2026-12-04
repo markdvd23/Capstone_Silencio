@@ -29,14 +29,14 @@
 | 1 | Stay quiet | Node LED **green**; Live Monitor shows T-01/T-02 quiet (~30 dBA) | "Each table has a sensor node. Green means the table is quiet." |
 | 2 | One person says a sentence near node 2 | LED turns **yellow within a fraction of a second** | "The node reacts to its own microphone instantly — yellow means *loud right now*." |
 | 3 | A short cough / clap / tap the table | Yellow briefly, **never red** | "A single noise is not a violation. We only alert on sustained *conversation*." |
-| 4 | Two people **talk normally** for ~20 s | LED turns **red** after ~15 s; **Alerts** and **Floor Map** show T-02 in violation with the table name | "The server recognised the rhythm of speech — syllables at 3–8 per second — and confirmed it was sustained. The librarian now knows *exactly which table*." |
+| 4 | Two people **talk normally** for ~20 s | LED turns **red** after ~6–10 s; **Alerts** and **Floor Map** show T-02 in violation with the table name | "The server recognised the rhythm of speech — syllables at 3–8 per second — and confirmed it was sustained. The librarian now knows *exactly which table*." |
 | 5 | Show **Floor Map**, click T-02 | Live reading, moving average, last seen | "Location-specific — no more walking the floor to find the source." |
 | 6 | Stop talking | LED returns to **green** ~10 s later | "When the table quiets down, the indicator clears itself." |
 | 7 | **Alerts** → Resolve → "Spoke to the table" | Alert closes | "The librarian records what happened. That outcome feeds our false-alarm rate in Analytics." |
 | 8 | Show **Analytics** and **Reports** (PDF/CSV) | Violations by hour/day, top tables, false-alarm rate | "Evidence for library policy: when and where noise happens." |
 | 9 | (Optional) **Devices** page | Coordinator + both nodes online, last seen | "Device health for maintenance." |
 
-**Tip:** if a step is slow, keep talking about the next point — red takes ~15 s on purpose.
+**Tip:** if a step is slow, keep talking about the next point — red takes several seconds on purpose.
 
 ## 4. Likely panel questions
 - **"Do you record conversations?"** — No. The node sends only loudness: one second as 50 loudness values. Speech cannot be reconstructed from it. We detect *that* people are talking, never *what* they say.

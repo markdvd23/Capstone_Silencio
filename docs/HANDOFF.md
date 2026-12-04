@@ -28,7 +28,7 @@ this was written.
   auto-join from a list of known networks; `wifi`/`host` serial commands, so changing
   networks needs no reflash.
 - Tuned, verified configuration: threshold 37 dBA floor, adaptive limit floor+5 (max
-  49), moving-average window 1, `LED_LIVE_SECONDS=10`, calibration 403 / 50.3 on both
+  49), moving-average window 1, `LED_LIVE_SECONDS=15`, calibration 403 / 50.3 on both
   nodes. Both nodes run the MAX9814 again (the MAX4466 is off the build).
 - Classifier evaluation: 5-fold CV on 561 samples gives 70.1 % accuracy, 71.3 %
   precision, 66.2 % recall, F1 0.69.
@@ -84,7 +84,20 @@ this was written.
 | 4 | The manuscript List of Tables and TOC page numbers are stale | manuscript | Table 13 is listed on p. 52 but prints on p. 93. Fix by typing, **never** with Word's Update. |
 | 5 | Manuscript Figures 1, 2 and 6 are outdated images | manuscript | 1 and 2 say "LED table indicator" (not RGB). 6 is an AI render with old dBA bands. |
 | 6 | No automated tests | backend and dashboard | `npm test` is a stub. Verification is manual (see below). |
-| 7 | `LED_LIVE_SECONDS=10` causes occasional red→green flicker mid-conversation | `silencio-backend/.env` | This is a known trade-off. 20 s (the code default) flickers less. |
+| 7 | Channel hunting (node with no Wi-Fi) cannot receive the coordinator | table-unit `followCoordinator` | While hunting, the node is heard by the coordinator but hears nothing back (0 LED commands), so it never locks. Joined nodes no longer hunt (4 Dec 2026), so this only matters on a network the node can't join, e.g. campus Wi-Fi. Workaround: `channel <n>` over serial, or give the node the Wi-Fi password. |
+
+## Timing and LEDs (4 Dec 2026)
+
+- Tables send every ~1.1 s, the coordinator forwards every 1 s, and red is held
+  15 s (`LED_LIVE_SECONDS=15`, set in Railway and `.env`). Measured: about 83 % of
+  T-01's readings stored, steady; a coordinator restart costs ~18 s of data.
+  Expected: red ~6–10 s after talking starts, off ~15 s after it stops.
+- T-01 now has **three red LEDs** on D1/D2/D5 (`RED_LED_BAR=1` in `platformio.ini`),
+  all moving together. The manuscript's LED description (Figures 1–2, LED states)
+  still says one RGB LED — update it in Google Drive.
+- T-02 has not been flashed with this firmware yet.
+- Battery: run time is now measured by the server (`device_power_runs`, Devices page,
+  `tools/battery-runs.mjs`). Battery % would need an ADS1115 (the mic uses A0).
 
 ## Calibration check against a phone meter (3 Dec 2026, T-01)
 

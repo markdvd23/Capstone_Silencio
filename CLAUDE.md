@@ -54,10 +54,10 @@ edit it there, and treat local `.docx` copies (such as
 
 ```
 Table unit (ESP8266 + MAX9814 + RGB LED)
-   │  ESP-NOW, every 2 s: node_id, raw ADC level, 50-value loudness envelope
+   │  ESP-NOW, every ~1.1 s (each sent 3×): node_id, raw ADC level, 50-value loudness envelope
    ▼
 Zone coordinator (ESP32, ≤4 tables)  ── the ONLY device on Wi-Fi
-   │  HTTP POST /api/noise/readings/batch   (x-api-key = INGEST_API_KEY)
+   │  HTTPS POST /api/noise/readings/batch every 1 s (x-api-key = INGEST_API_KEY)
    │  server found via mDNS silencio.local, or `host <ip>` pinned over serial
    ▼
 Backend (Node 18+/Express 5, port 4000) ⇄ PostgreSQL 18 (db "silencio")
@@ -77,7 +77,7 @@ Dashboard (React/Vite, port 5173) polls REST every 2 s, JWT auth (+ optional TOT
   readings above the limit spanning ≥1.5 s.
 - **LED states**: green = quiet (only with a fresh server verdict) · yellow = node's
   own instant trigger (mirrors the server's room limit, ~0.3 s) · red = server
-  confirmed conversation, held `LED_LIVE_SECONDS` (**10** in `.env`; code default 20)
+  confirmed conversation, held `LED_LIVE_SECONDS` (**15** in `.env` and Railway; code default 20)
   · flashing red = escalated · blue pulse = snoozed.
 - **Escalation**: unaddressed 5 min, or 3rd violation while earlier alerts are open →
   high priority, flashing red, email (if SMTP set).
@@ -161,7 +161,10 @@ Device serial commands (no reflash needed): `wifi "SSID" password`, `wifi clear`
 | Threshold **37** dBA as the floor, below the speech distribution | 43 was tuned while the GAIN wire had fallen off (chip at 60 dB, ~10 dB hot). A threshold *through* the speech distribution made detection a coin flip (fired 2 of 3 runs); at 37 it fired every run. |
 | Live room-adaptive limit (floor + 5 dB, max **49**) | The library's own floor rose 37 → 43 dBA from 9 to 11 AM, keeping tables red from other tables' talk. Cap 49 because the MAX9814 AGC holds table speech at ~52–53. |
 | Moving-average window **1** (was 3) | The average carried pre-conversation silence; onset halved from ~32 s to ~16 s with zero false alarms in 14 min of quiet. The ≥2-readings rule already smooths. |
-| Red hold `LED_LIVE_SECONDS=10` (was 20) | Faster return to green; accepts occasional mid-talk flicker. |
+| Red hold `LED_LIVE_SECONDS=15` (20 → 10 → 15) | 10 blinked off during an 8 s pause in talk (4 Dec 2026); 15 covers normal pauses and still clears ~15 s after talking stops. |
+| Readings every 1 s (was 2 s), coordinator forwards every 1 s | Red comes on in ~6–10 s instead of ~10–15 s. The 1 s envelope is kept: the classifier was trained and validated on it. |
+| T-01: three red LEDs (`RED_LED_BAR=1`), always together | Brighter than one RGB LED. No early one-LED hint: a lone LED read as a fault. Off = quiet, all on = confirmed talk, flashing = escalated. T-02 keeps the RGB LED. |
+| Table unit never leaves Wi-Fi to search channels while joined | Leaving made it unable to hear the coordinator (receive fails while channel-hunting) and readings came in bursts with 10–30 s gaps. Hunting is only for a node with no Wi-Fi. |
 | Instant local yellow on the node | Gives students feedback in ~0.3 s while red still waits for server confirmation (~15 s). |
 | MAX9814 (AGC, table-centre), not MAX4466 | MAX4466 reached 91 % precision only when mounted ~20 cm away; at table distance it sits at the noise floor. Never pool MAX4466 and MAX9814 training samples. |
 | MAX9814 GAIN **and** A/R wired to 3V3 | GAIN at 3V3 = fixed 40 dB, which the calibration assumes. A/R at 3V3 caught 18/20 vs 14/20 floating, same precision. |

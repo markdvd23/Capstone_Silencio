@@ -83,7 +83,7 @@ flowchart LR
 |---|---|
 | Green | Quiet (shown only while the server's verdict is fresh) |
 | Yellow | Warning: louder than the room. Set by the table unit itself within a fraction of a second, using a trigger that mirrors the server's room-adaptive limit |
-| Red | Violation: the server confirmed a sustained conversation. Clears about 10 seconds after talking stops (`LED_LIVE_SECONDS`) |
+| Red | Violation: the server confirmed a sustained conversation. Clears about 15 seconds after talking stops (`LED_LIVE_SECONDS`) |
 | Flashing red | Escalated alert |
 | Blue pulse | Alerts for the table are snoozed by staff |
 
