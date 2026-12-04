@@ -427,7 +427,11 @@ static void invalidateServer() {
 
 static const uint8_t MAX_NODES = 4;
 static const uint16_t ENVELOPE_SLOTS = 50;
-static const uint32_t FORWARD_INTERVAL_MS = 2000;
+// Matches the table units' 1s send rate (was 2s, changed 4 Dec 2026). Each
+// slot holds only the newest reading, so forwarding slower than the tables
+// send would silently drop every other reading. The server's reply carries the
+// LED states, so this is also how often a table's light can change.
+static const uint32_t FORWARD_INTERVAL_MS = 1000;
 // A node that has said nothing for this long is dropped from the batch, so a
 // dead table stops being reported as if it were still sending.
 static const uint32_t NODE_STALE_MS = 15000;

@@ -56,9 +56,13 @@ static const uint16_t ENVELOPE_SLOT_MS = 20;
 static const uint16_t ENVELOPE_SLOT_SAMPLES = (uint16_t)((SAMPLE_HZ * ENVELOPE_SLOT_MS) / 1000);
 static const uint32_t LOOP_PERIOD_MS = 200;
 // The backend confirms a violation from the time span between qualifying
-// readings, so posting every 2s lets a 1.5s minimum activity duration resolve
-// within a couple of samples.
-static const uint32_t POST_INTERVAL_MS = 2000;
+// readings, so the send rate sets how fast red can come on. Every 1s (was 2s,
+// changed 4 Dec 2026): the 1.5s minimum activity duration then resolves in 3
+// readings over 2s instead of 2 readings over 2-4s, and a reading the
+// classifier scores as non-speech costs 1s of delay instead of 2s. The 1s
+// envelope capture now fills most of each cycle, so it keeps the LEDs driven
+// itself (see captureEnvelope).
+static const uint32_t POST_INTERVAL_MS = 1000;
 static const float DB_MIN = 30.0f;
 static const float DB_MAX = 110.0f;
 
@@ -226,9 +230,9 @@ static const uint8_t RGB_BLUE_PIN = D5;          // GPIO14
 // resistor to its pin, short leg to GND) instead of one RGB LED. Three because
 // one 5 mm LED is hard to see across a lit room, and one pin per LED because a
 // single ESP8266 pin should not source three LEDs' current (~27 mA). The table
-// then only ever shows red: dark when quiet, one LED on the instant local
-// trigger, all three when the server confirms conversation, all three
-// flickering when escalated. Set per board in platformio.ini.
+// then only ever shows red, all three together: dark when quiet, all three on
+// when the server confirms conversation, all three flickering when escalated.
+// Set per board in platformio.ini.
 #ifndef RED_LED_BAR
 #define RED_LED_BAR 0
 #endif
@@ -268,7 +272,7 @@ static volatile uint32_t lastLedCommandAt = 0;
 static const float P2P_AT_37_DBA = 87.0f;
 static const float P2P_AT_49_DBA = 347.0f;
 static const float ROOM_MARGIN_FACTOR = 1.778f;     // +5 dB
-static const uint16_t ROOM_SAMPLES = 300;           // 10 min at one per 2 s
+static const uint16_t ROOM_SAMPLES = 600;           // 10 min at one per second
 static const uint16_t ROOM_MIN_SAMPLES = 60;        // server's minimum, too
 static const uint32_t ROOM_RECALC_MS = 15000;       // server's cache period
 static uint16_t roomP2p[ROOM_SAMPLES];
@@ -325,7 +329,9 @@ static void driveLed() {
 #if RED_LED_BAR
   bool redAll = false;
   switch (state) {
-    case LED_WARNING:    r = true; break;                     // one LED: early hint
+    // No early hint: the three LEDs always move together, and only on the
+    // server's confirmation. One LED lit alone read as "something is wrong
+    // with the unit" rather than "getting loud" (team decision, 4 Dec 2026).
     case LED_VIOLATION:  redAll = true; break;                // all three: talking
     case LED_ESCALATION: redAll = (now % 200) < 100; break;   // all three flicker
     default: break;                                           // quiet / snoozed: dark
@@ -556,6 +562,14 @@ static void followCoordinator() {
   switch (chanMode) {
     case CHAN_WIFI:
       if (coordinatorAlive()) return;
+      // Joined to Wi-Fi means already on the access point's channel, which is
+      // the coordinator's when both use the same network. A quiet coordinator
+      // is then down or rebooting, not on another channel - and leaving Wi-Fi
+      // to search made it worse: reflashing the coordinator (a minute offline)
+      // sent T-01 searching, it could not hear the coordinator while searching,
+      // and readings arrived in bursts with 10-30 s gaps (4 Dec 2026). Stay,
+      // and let the direct-post fallback carry readings meanwhile.
+      if (WiFi.status() == WL_CONNECTED) return;
       if (now - espnowReadyAt < HUNT_START_AFTER_MS) return;
       if (huntGaveUpAt && now - huntGaveUpAt < HUNT_RETRY_AFTER_MS) return;
       startHunt(heartbeatsHeard ? "went quiet on the Wi-Fi channel" : "not on the Wi-Fi channel");
@@ -570,12 +584,11 @@ static void followCoordinator() {
       if (++huntIdx >= HUNT_STEPS) {
         huntIdx = 0;
         if (++huntSweeps >= HUNT_MAX_SWEEPS) {
-          Serial.println(F("no coordinator on any channel - back to Wi-Fi, will search again in 1 min"));
-          chanMode = CHAN_WIFI;
-          huntGaveUpAt = now;
-          espnowReadyAt = now;
-          WiFi.setAutoReconnect(true);
-          connectBestKnown();
+          // Restart rather than rejoin in place: after the channel hopping,
+          // rejoining failed every 15 s while a fresh boot joins at once.
+          Serial.println(F("no coordinator on any channel - restarting to rejoin Wi-Fi"));
+          delay(100);
+          ESP.restart();
           return;
         }
       }
@@ -685,6 +698,9 @@ static void captureEnvelope() {
     envelope[slot] = (uint16_t)(hi - lo);
     // One second of tight ADC reads would otherwise starve the Wi-Fi stack.
     yield();
+    // With a capture every second, the loop spends most of its time in here;
+    // without this the escalation flicker would freeze for a second at a time.
+    driveLed();
   }
 }
 
