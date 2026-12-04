@@ -2,6 +2,9 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
 #include <espnow.h>
+extern "C" {
+#include <user_interface.h>   // wifi_set_channel, for following the coordinator
+}
 #include <EEPROM.h>
 #include <algorithm>
 
@@ -219,6 +222,17 @@ static const uint8_t RGB_BLUE_PIN = D5;          // GPIO14
 // Common-cathode RGB LEDs share a leg to GND and light on HIGH; common-anode
 // ones share a leg to 3V and light on LOW. Which one a given part is cannot be
 // told by looking at it — if the colours come out inverted, flip this.
+// RED_LED_BAR=1: three plain red LEDs on D1, D2 and D5 (each with its own
+// resistor to its pin, short leg to GND) instead of one RGB LED. Three because
+// one 5 mm LED is hard to see across a lit room, and one pin per LED because a
+// single ESP8266 pin should not source three LEDs' current (~27 mA). The table
+// then only ever shows red: dark when quiet, one LED on the instant local
+// trigger, all three when the server confirms conversation, all three
+// flickering when escalated. Set per board in platformio.ini.
+#ifndef RED_LED_BAR
+#define RED_LED_BAR 0
+#endif
+
 #ifndef RGB_COMMON_ANODE
 #define RGB_COMMON_ANODE 0
 #endif
@@ -308,6 +322,17 @@ static void driveLed() {
                            (now - lastLocalLoudAt) < LOCAL_LOUD_HOLD_MS;
   if (state == LED_NORMAL && locallyLoud) state = LED_WARNING;
   bool r = false, g = false, b = false;
+#if RED_LED_BAR
+  bool redAll = false;
+  switch (state) {
+    case LED_WARNING:    r = true; break;                     // one LED: early hint
+    case LED_VIOLATION:  redAll = true; break;                // all three: talking
+    case LED_ESCALATION: redAll = (now % 200) < 100; break;   // all three flicker
+    default: break;                                           // quiet / snoozed: dark
+  }
+  if (redAll) { r = true; g = true; b = true; }
+  (void)haveVerdict;
+#else
   switch (state) {
     case LED_WARNING:    r = true; g = true; break;         // steady yellow
     case LED_VIOLATION:  r = true; break;                   // steady red
@@ -315,6 +340,7 @@ static void driveLed() {
     case LED_SNOOZED:    b = (now % 4000) < 150; break;     // blue heartbeat
     default:             g = haveVerdict; break;            // green when quiet
   }
+#endif
   const uint8_t ON = RGB_COMMON_ANODE ? LOW : HIGH;
   const uint8_t OFF = RGB_COMMON_ANODE ? HIGH : LOW;
   digitalWrite(EXT_LED_PIN, r ? ON : OFF);
@@ -371,6 +397,40 @@ static const uint16_t ESPNOW_REPEAT_GAP_MS = 25;
 // now falls back to a direct post only when the coordinator has actually gone
 // quiet, which is what coordinatorAlive() below reports.)
 
+// ---- Following the coordinator's channel ----
+//
+// ESP-NOW only works when this node and the coordinator are on the same radio
+// channel. The node used to get that channel by joining the same Wi-Fi as the
+// coordinator, which works on a phone hotspot (one access point, one channel)
+// but not on campus Wi-Fi: T.I.P.ian Student has many access points on
+// channels 1, 6, 11 and more, and on 4 Dec 2026 T-01 joined one on channel 1
+// while the coordinator joined one on channel 6, so nothing got through.
+//
+// So the node still joins Wi-Fi first (on a hotspot that is instant and keeps
+// the direct-post fallback), but if it hears no coordinator for a while it
+// drops Wi-Fi and searches the channels itself, listening for the
+// coordinator's heartbeat (sent twice every 3 s) or its LED broadcasts. Common
+// campus channels first. Once found it stays there; if the coordinator goes
+// quiet again (it may have roamed to another access point) it searches again.
+enum ChanMode : uint8_t { CHAN_WIFI, CHAN_HUNTING, CHAN_LOCKED };
+static ChanMode chanMode = CHAN_WIFI;
+static const uint8_t HUNT_ORDER[] = { 1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13 };
+static const uint8_t HUNT_STEPS = sizeof(HUNT_ORDER) / sizeof(HUNT_ORDER[0]);
+// Long enough for one heartbeat interval plus slack: heartbeats are lossy
+// broadcasts (often only one in five arrives), so a channel can need more than
+// one sweep. A full sweep is under a minute.
+static const uint32_t HUNT_DWELL_MS = 4000;
+// How long Wi-Fi gets to deliver a coordinator before we go looking ourselves.
+static const uint32_t HUNT_START_AFTER_MS = 20000;
+// After this many sweeps with nothing heard, go back to Wi-Fi for a minute:
+// there may simply be no coordinator (bench use), and Wi-Fi keeps the direct
+// post working.
+static const uint8_t HUNT_MAX_SWEEPS = 3;
+static const uint32_t HUNT_RETRY_AFTER_MS = 60000;
+static uint8_t huntIdx = 0, huntSweeps = 0;
+static uint32_t huntStepAt = 0, espnowReadyAt = 0, huntGaveUpAt = 0;
+static uint8_t manualChannel = 0;   // set by `channel <n>`; not saved across reboots
+
 static bool coordinatorAlive() {
   return heartbeatsHeard > 0 && (millis() - lastHeartbeatAt) < HEARTBEAT_TIMEOUT_MS;
 }
@@ -422,6 +482,10 @@ static void onEspNowRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
   }
 
   if (magic == LED_MAGIC && len == (uint8_t)sizeof(LedCommand)) {
+    // Any table's LED command comes from the coordinator, so it proves the
+    // coordinator is on this channel just as a heartbeat does.
+    lastHeartbeatAt = millis();
+    heartbeatsHeard++;
     LedCommand cmd;
     memcpy(&cmd, data, sizeof(cmd));
     cmd.node_id[sizeof(cmd.node_id) - 1] = '\0';
@@ -458,7 +522,70 @@ static void espnowSetup() {
 
   espnowReady = true;
   espnowChannel = channel;
+  espnowReadyAt = millis();
   Serial.printf("ESP-NOW ready (broadcast) on channel %u\n", (unsigned)channel);
+}
+
+// Moves the radio and the broadcast peer to one channel. Only meaningful while
+// not associated: an associated station is held on its access point's channel.
+static void tuneTo(uint8_t ch) {
+  wifi_set_channel(ch);
+  if (espnowReady) esp_now_set_peer_channel(broadcastMac, ch);
+  espnowChannel = ch;
+}
+
+static void leaveWifi() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+}
+
+static void startHunt(const char* why) {
+  Serial.printf("coordinator not heard (%s) - searching channels\n", why);
+  leaveWifi();
+  chanMode = CHAN_HUNTING;
+  huntIdx = 0;
+  huntSweeps = 0;
+  tuneTo(HUNT_ORDER[0]);
+  huntStepAt = millis();
+}
+
+// Called every loop pass; cheap unless it is time to change channel.
+static void followCoordinator() {
+  if (!espnowReady || manualChannel) return;
+  uint32_t now = millis();
+  switch (chanMode) {
+    case CHAN_WIFI:
+      if (coordinatorAlive()) return;
+      if (now - espnowReadyAt < HUNT_START_AFTER_MS) return;
+      if (huntGaveUpAt && now - huntGaveUpAt < HUNT_RETRY_AFTER_MS) return;
+      startHunt(heartbeatsHeard ? "went quiet on the Wi-Fi channel" : "not on the Wi-Fi channel");
+      return;
+    case CHAN_HUNTING:
+      if (heartbeatsHeard && (int32_t)(lastHeartbeatAt - huntStepAt) >= 0) {
+        chanMode = CHAN_LOCKED;
+        Serial.printf("found the coordinator on channel %u - staying here\n", (unsigned)espnowChannel);
+        return;
+      }
+      if (now - huntStepAt < HUNT_DWELL_MS) return;
+      if (++huntIdx >= HUNT_STEPS) {
+        huntIdx = 0;
+        if (++huntSweeps >= HUNT_MAX_SWEEPS) {
+          Serial.println(F("no coordinator on any channel - back to Wi-Fi, will search again in 1 min"));
+          chanMode = CHAN_WIFI;
+          huntGaveUpAt = now;
+          espnowReadyAt = now;
+          WiFi.setAutoReconnect(true);
+          connectBestKnown();
+          return;
+        }
+      }
+      tuneTo(HUNT_ORDER[huntIdx]);
+      huntStepAt = now;
+      return;
+    case CHAN_LOCKED:
+      if (!coordinatorAlive()) startHunt("went quiet");
+      return;
+  }
 }
 
 // Keeps Wi-Fi up without anyone at the serial port, and ESP-NOW on the same
@@ -1033,7 +1160,38 @@ static void applyCommand(String line) {
     Serial.println(F("          wifi [\"SSID\" [password]|clear]   which network"));
     Serial.println(F("          led <normal|warning|violation|escalation|snoozed>"));
     Serial.println(F("          host [<ip>|auto]   where the server is"));
+    Serial.println(F("          channel [<1-13>|auto]   ESP-NOW channel (normally automatic)"));
     Serial.println(F("label classes: speech impact repeated_impact quiet equipment other"));
+  } else if (lower == F("channel") || lower.startsWith(F("channel "))) {
+    String arg = lower.substring(7);
+    arg.trim();
+    if (!arg.length()) {
+      const char* mode = manualChannel ? "fixed by hand"
+                       : chanMode == CHAN_LOCKED ? "following the coordinator"
+                       : chanMode == CHAN_HUNTING ? "searching for the coordinator"
+                       : "from Wi-Fi";
+      Serial.printf("ESP-NOW channel %u (%s), coordinator %s\n", (unsigned)espnowChannel, mode,
+                    coordinatorAlive() ? "heard" : "not heard");
+      Serial.println(F("usage: channel <1-13> to fix it | channel auto"));
+    } else if (arg == F("auto")) {
+      manualChannel = 0;
+      chanMode = CHAN_WIFI;
+      huntGaveUpAt = 0;
+      espnowReadyAt = millis();
+      WiFi.setAutoReconnect(true);
+      connectBestKnown();
+      Serial.println(F("channel: automatic (Wi-Fi first, then search)"));
+    } else {
+      int ch = arg.toInt();
+      if (ch < 1 || ch > 13 || !espnowReady) {
+        Serial.println(F("usage: channel <1-13> | channel auto   (ESP-NOW must be running)"));
+      } else {
+        manualChannel = (uint8_t)ch;
+        leaveWifi();
+        tuneTo((uint8_t)ch);
+        Serial.printf("channel fixed at %d until reboot or 'channel auto'\n", ch);
+      }
+    }
   } else if (lower.startsWith(F("host"))) {
     String arg = lower.substring(4);
     arg.trim();
@@ -1398,6 +1556,7 @@ static void recalcLocalTrigger() {
 void loop() {
   handleSerial();
   driveLed();
+  followCoordinator();
 
   static uint32_t lastRoomCalc = 0;
   if (millis() - lastRoomCalc >= ROOM_RECALC_MS) {
@@ -1454,7 +1613,10 @@ void loop() {
   if (now - lastPost >= POST_INTERVAL_MS) {
     lastPost = now;
     recordRoomSample(stats.p2p);
-    if (networkEnabled()) maintainWifi();
+    // Off Wi-Fi on purpose while following the coordinator's channel:
+    // rejoining would drag the radio back to the access point's channel.
+    bool onWifiPath = chanMode == CHAN_WIFI && !manualChannel;
+    if (networkEnabled() && onWifiPath) maintainWifi();
     // Readings keep going to the coordinator while Wi-Fi is down. This node
     // only joins Wi-Fi to learn the channel; the coordinator is what carries
     // the data, and it may be perfectly reachable while this node's own link to
@@ -1484,7 +1646,10 @@ void loop() {
       // coordinator is alive — that is what the heartbeat is for — so ask that
       // instead of posting on a fixed cycle regardless.
       bool sent = sendViaEspNow(stats);
-      if (!sent || !coordinatorAlive()) {
+      if (!onWifiPath) {
+        // No Wi-Fi here, so no direct post: the coordinator is the only path.
+        Serial.println(coordinatorAlive() ? F("-> coordinator") : F("-> coordinator (searching)"));
+      } else if (!sent || !coordinatorAlive()) {
         postReading(stats);
       } else {
         Serial.println(F("-> coordinator"));
