@@ -86,6 +86,30 @@ this was written.
 | 6 | No automated tests | backend and dashboard | `npm test` is a stub. Verification is manual (see below). |
 | 7 | `LED_LIVE_SECONDS=10` causes occasional red→green flicker mid-conversation | `silencio-backend/.env` | This is a known trade-off. 20 s (the code default) flickers less. |
 
+## Calibration check against a phone meter (3 Dec 2026, T-01)
+
+T-01 (MAX9814) was compared with a phone sound meter (LAeq, A-weighted) held next
+to the mic, 20 s per level. "T-01" is the energy average of its readings under the
+deployed calibration (offset 50.3, gain 403).
+
+| Level | Phone LAeq | T-01 (deployed) | Difference |
+|---|---|---|---|
+| Quiet room | 51.0 | 30.3 | −20.7 |
+| Normal talking (30–50 cm) | 68.2 | 46.7 | −21.5 |
+| Loud talking | 81.8 | 45.7 | −36.1 |
+
+- Quiet and normal agree: the sensor scale reads about **21 dB below** a phone
+  meter. An offset of **71.4** would match the phone within 0.4 dB at those levels
+  (T-01's display-only serial `offset` is already 71).
+- Loud talking cannot be calibrated: the MAX9814 AGC turns its gain down after
+  each loud word, so the pauses read below the quiet room (raw p2p 2–20) and the
+  average comes out no higher than normal talking.
+- **Decision: the deployed calibration was kept.** The 37 floor and 49 cap are tuned
+  on this sensor scale, and switching to true dBA would need them moved to 58/70
+  (49 is `ROOM_CEILING_DBA` in `noisePipeline.js`) plus a re-test and manuscript
+  changes. This measurement supports the manuscript's "sensor-scale field
+  calibration" wording. A phone meter is itself only accurate to a few dB.
+
 ## Next steps (suggested order)
 
 1. Align the forms with Table 13 (open item 1). Fill in the cover fields (item 2).
