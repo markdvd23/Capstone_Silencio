@@ -601,10 +601,33 @@ export async function markSustainedExceedance(nodeId) {
   );
 }
 
+// A silence longer than this ends a battery run: the unit was switched off or
+// its 18650 went flat. Ten minutes, not the 60 s offline threshold, because
+// ESP-NOW loss and a coordinator reconnecting can leave gaps of a minute or
+// two in a unit that never lost power. A network outage longer than this is
+// also recorded as a run ending, so read short runs with that in mind.
+const POWER_RUN_GAP_SECONDS = Math.max(120, Number(process.env.POWER_RUN_GAP_SECONDS) || 600);
+
 export async function updateDeviceCurrentReading(nodeId, calibratedDba, threshold) {
+  // File the run that ended, if this reading is the first after a long gap.
+  await db.query(
+    `INSERT INTO device_power_runs (node_id, started_at, ended_at, seconds)
+     SELECT node_id, power_on_at, last_seen,
+            GREATEST(0, EXTRACT(EPOCH FROM last_seen - power_on_at))::int
+     FROM devices
+     WHERE node_id = $1 AND power_on_at IS NOT NULL AND last_seen IS NOT NULL
+       AND last_seen < NOW() - ($2 * INTERVAL '1 second')
+     ON CONFLICT (node_id, started_at) DO NOTHING`,
+    [nodeId, POWER_RUN_GAP_SECONDS]
+  );
   await db.query(
     `UPDATE devices
-     SET last_seen = NOW(), online = TRUE,
+     SET power_on_at = CASE
+           WHEN power_on_at IS NULL OR last_seen IS NULL
+                OR last_seen < NOW() - ($4 * INTERVAL '1 second') THEN NOW()
+           ELSE power_on_at
+         END,
+         last_seen = NOW(), online = TRUE,
          violation_active = COALESCE(violation_active, FALSE),
          warning_active = $2::numeric >= $3::numeric,
          led_state = CASE
@@ -613,7 +636,7 @@ export async function updateDeviceCurrentReading(nodeId, calibratedDba, threshol
            ELSE 'normal'
          END
      WHERE node_id = $1 AND NOT COALESCE(disabled, FALSE)`,
-    [nodeId, calibratedDba, threshold]
+    [nodeId, calibratedDba, threshold, POWER_RUN_GAP_SECONDS]
   );
 }
 

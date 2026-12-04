@@ -656,6 +656,23 @@ async function ensureNoisePipelineSchema() {
   await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_violation_at TIMESTAMPTZ`);
   await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE`);
 
+  // Battery run time. A table unit cannot measure its own 18650 (its only ADC
+  // is the microphone's), but the server sees exactly when it starts and stops
+  // reporting. power_on_at marks the start of the current unbroken run; when a
+  // unit comes back after a long silence, the run that just ended is filed in
+  // device_power_runs. That is the measured run time the manuscript needs.
+  await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS power_on_at TIMESTAMPTZ`);
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS device_power_runs (
+      id SERIAL PRIMARY KEY,
+      node_id VARCHAR(50) NOT NULL,
+      started_at TIMESTAMPTZ NOT NULL,
+      ended_at TIMESTAMPTZ NOT NULL,
+      seconds INTEGER NOT NULL,
+      UNIQUE (node_id, started_at)
+    )
+  `);
+
   // Staff-set temporary silence for a known event. Distinct from `disabled`,
   // which is an admin taking a unit out of service indefinitely.
   await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS snoozed_until TIMESTAMPTZ`);
@@ -2919,7 +2936,11 @@ app.get("/api/devices", async (req, res) => {
     const r = await db.query(
       `SELECT d.id, d.node_id, d.table_name, d.zone, d.building_id, d.battery,
               d.online, d.disabled, d.last_seen, d.created_at,
-              d.floor_id, d.created_by, d.notes,
+              d.floor_id, d.created_by, d.notes, d.power_on_at,
+              EXTRACT(EPOCH FROM (CASE WHEN d.online THEN NOW() ELSE d.last_seen END)
+                                 - d.power_on_at)::int AS run_seconds,
+              (SELECT r.seconds FROM device_power_runs r WHERE r.node_id = d.node_id
+               ORDER BY r.ended_at DESC LIMIT 1) AS last_run_seconds,
               f.name AS floor_name, f.level AS floor_level,
               COUNT(n.id)::int AS readings
        FROM devices d
@@ -2927,7 +2948,7 @@ app.get("/api/devices", async (req, res) => {
        LEFT JOIN noise_readings n ON n.node_id = d.node_id
        GROUP BY d.id, d.node_id, d.table_name, d.zone, d.building_id, d.battery,
                 d.online, d.disabled, d.last_seen, d.created_at,
-                d.floor_id, d.created_by, d.notes, f.name, f.level
+                d.floor_id, d.created_by, d.notes, d.power_on_at, f.name, f.level
        ORDER BY d.created_at DESC`
     );
     res.json({ ok: true, devices: r.rows });

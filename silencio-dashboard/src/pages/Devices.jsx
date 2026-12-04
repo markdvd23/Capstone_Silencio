@@ -3,7 +3,7 @@ import DashboardLayout, { LiveStatus } from "../components/DashboardLayout";
 import BuildingSelector from "../components/BuildingSelector";
 import { useBuilding } from "../context/BuildingContext";
 import { T } from "../theme/tokens";
-import { fmtLastSeen } from "../lib/format";
+import { fmtLastSeen, fmtDuration } from "../lib/format";
 import ZoneCoordinators from "../components/ZoneCoordinators";
 import { api } from "../lib/api";
 
@@ -351,7 +351,23 @@ export default function Devices() {
                   <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 600, color: n.disabled ? T.yellow : n.online ? T.green : T.inkFaint }}>
                     <span className={`dv-status-dot ${n.disabled ? "offline" : n.online ? "online" : "offline"}`}
                       style={{ width: 8, height: 8, borderRadius: "50%", background: n.disabled ? T.yellow : n.online ? T.green : T.off, display: "inline-block" }} />
-                    {n.disabled ? "Disabled" : n.online ? "Online" : "Offline"}
+                    <span>
+                      {n.disabled ? "Disabled" : n.online ? "Online" : "Offline"}
+                      {/* Battery run time, measured by the server from when the
+                          unit started and stopped reporting (it cannot read its
+                          own 18650). While running: how long so far. Once it
+                          has gone quiet: how long the last run lasted. */}
+                      {!n.disabled && n.power_on_at && (
+                        <span style={{ display: "block", fontSize: 11, color: T.inkFaint, fontWeight: 400, marginTop: 2 }}>
+                          {n.online ? "running" : "last run"} {fmtDuration(n.run_seconds)}
+                        </span>
+                      )}
+                      {!n.disabled && !n.power_on_at && n.last_run_seconds != null && (
+                        <span style={{ display: "block", fontSize: 11, color: T.inkFaint, fontWeight: 400, marginTop: 2 }}>
+                          last run {fmtDuration(n.last_run_seconds)}
+                        </span>
+                      )}
+                    </span>
                   </span>
                   <div style={{ display: "flex", gap: 8, justifySelf: "end" }}>
                     {/* Reflects the administrative flag only.
