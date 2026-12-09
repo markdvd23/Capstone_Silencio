@@ -74,8 +74,9 @@ Dashboard (React/Vite, port 5173) polls REST every 2 s, JWT auth (+ optional TOT
   deployed 403 / 50.3) → moving average (window **1**) → speech classifier
   (envelope modulation depth + energy in the 3–8 Hz syllable band) → room-adaptive
   limit (10th percentile of that node's last 10 min, ≥60 samples, **+5 dB**,
-  clamped to [Settings threshold **37**, **49**] dBA) → violation needs ≥2 speech
-  readings above the limit spanning ≥1.5 s.
+  clamped to [Settings threshold **37**, **49**] dBA; warm-up with <60 samples: 49
+  until 15 readings, then floor+5 of those) → violation needs ≥2 speech readings
+  above the limit within 5 s (`sample_interval_ms` 1000).
 - **LED states**: green = quiet (only with a fresh server verdict) · yellow = node's
   own instant trigger (mirrors the server's room limit, ~0.3 s) · red = server
   confirmed conversation, held `LED_LIVE_SECONDS` (**15** in `.env` and Railway; code default 20)

@@ -159,6 +159,9 @@ const ROOM_PERCENTILE = 0.10;
 // Two minutes of readings at one every two seconds. Fewer, and one quiet or
 // loud moment decides the floor.
 const ROOM_MIN_SAMPLES = 60;
+// Fewer readings than ROOM_MIN_SAMPLES still say more about the room than the
+// fixed threshold does; about 15 s at one reading a second.
+const ROOM_WARMUP_MIN_SAMPLES = 15;
 // Talking at the table measured 5-10 dB over the room's floor.
 const ROOM_MARGIN_DBA = 5;
 // The MAX9814's automatic gain holds speech at the table to ~52-53 dBA on this
@@ -205,8 +208,20 @@ export function resolveThreshold(baseline, settings) {
     return { value: fixed, source: "fixed", baseline: null };
   }
   if (!baseline || baseline.sampleCount < ROOM_MIN_SAMPLES) {
+    // Warm-up. This used to fall back to the fixed 37, below a library's own
+    // floor (~41 on 9 Dec 2026), so a unit switched on there raised alerts in
+    // its first minutes with no one talking at the table (15:23, 15:24, 15:26).
+    // Now: the floor of the readings so far once there are a few, and until
+    // then only the ceiling, which table talk still reaches (the AGC holds it
+    // at ~52-53). Both are at or above the fixed value, so warm-up can only
+    // remove alerts. Replay of 9 Dec: start-up 3 -> 0 alerts, talk 9 -> 9.
+    const seen = baseline?.sampleCount || 0;
+    const ceiling = Math.max(fixed, ROOM_CEILING_DBA);
+    const value = seen >= ROOM_WARMUP_MIN_SAMPLES
+      ? clamp(baseline.median + ROOM_MARGIN_DBA, fixed, ceiling)
+      : ceiling;
     return {
-      value: fixed,
+      value: Number(value.toFixed(1)),
       source: "learning",
       baseline,
       samplesNeeded: ROOM_MIN_SAMPLES - (baseline?.sampleCount || 0),

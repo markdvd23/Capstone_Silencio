@@ -109,8 +109,11 @@ tables, students at the table. All numbers are from the cloud DB on the sensor s
 - **After that, continuous student talk at the table was detected** (alerts 16:44,
   16:53–17:01, 17:10), confirmed by the team member present.
 - Ideas not done: train the classifier on library samples (`label speech` /
-  `label quiet` on T-01); a start-up limit above 37 until the room floor has 60
-  readings (the 15:23 alert fired in that warm-up).
+  `label quiet` on T-01).
+- **Warm-up fix (server):** with fewer than 60 readings the limit is now 49 until
+  15 readings, then their floor + 5 (was the fixed 37, under the library's ~41).
+  Replay: start-up 15:21–15:35 3 → 0 alerts; talk test and student talk unchanged
+  (1 and 8 episodes).
 
 ## Timing and LEDs (4 Dec 2026)
 
