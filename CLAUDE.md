@@ -56,7 +56,8 @@ edit it there, and treat local `.docx` copies (such as
 Table unit (ESP8266 + MAX9814 + RGB LED)
    │  ESP-NOW, every ~1.1 s (each sent 3×): node_id, raw ADC level, 50-value loudness envelope
    ▼
-Zone coordinator (ESP32, ≤4 tables)  ── the ONLY device on Wi-Fi
+Zone coordinator (ESP32, ≤4 tables)  ── the ONLY device on campus/hotspot Wi-Fi;
+   │  runs its own network "Silencio-Zone" that its tables join (same channel, always)
    │  HTTPS POST /api/noise/readings/batch every 1 s (x-api-key = INGEST_API_KEY)
    │  server found via mDNS silencio.local, or `host <ip>` pinned over serial
    ▼
@@ -173,6 +174,8 @@ Wi-Fi signal are on the dashboard's Devices page.
 | Red hold `LED_LIVE_SECONDS=15` (20 → 10 → 15) | 10 blinked off during an 8 s pause in talk (4 Dec 2026); 15 covers normal pauses and still clears ~15 s after talking stops. |
 | Readings every 1 s (was 2 s), coordinator forwards every 1 s | Red comes on in ~6–10 s instead of ~10–15 s. The 1 s envelope is kept: the classifier was trained and validated on it. |
 | T-01: three red LEDs (`RED_LED_BAR=1`), always together | Brighter than one RGB LED. No early one-LED hint: a lone LED read as a fault. Off = quiet, all on = confirmed talk, flashing = escalated. T-02 keeps the RGB LED. |
+| Tables join the coordinator's own Wi-Fi, `Silencio-Zone` (9 Dec 2026) | A table unit only hears the coordinator while joined to a network on its channel; off Wi-Fi it hears nothing, even on the right channel (ESP-NOW restart did not help). On campus Wi-Fi T-01 and the coordinator got different access points (ch 1 vs 11). The ESP32's own AP always shares its station's channel. Verified in the library: coordinator on `T.I.P.ian Student`, T-01 on the zone network, no hotspot. Tables prefer it over any stronger network. Name/password: `ZONE_AP_SSID`/`ZONE_AP_PASSWORD`, same in both `secrets.h`. |
+| `sample_interval_ms` **1000** (was 500) | Readings come every 1 s, so a talk needs 2 speech readings over the limit within 5 s (was 3). In the library a talk was missed by a pair 1.0 s apart; replay: 1 detection, 0 false alarms in ~17 min of quiet. Changed in the DB 9 Dec, logged in `settings_audit`. |
 | Table unit never leaves Wi-Fi to search channels while joined | Leaving made it unable to hear the coordinator (receive fails while channel-hunting) and readings came in bursts with 10–30 s gaps. Hunting is only for a node with no Wi-Fi. |
 | Instant local yellow on the node | Gives students feedback in ~0.3 s while red still waits for server confirmation (~15 s). |
 | MAX9814 (AGC, table-centre), not MAX4466 | MAX4466 reached 91 % precision only when mounted ~20 cm away; at table distance it sits at the noise floor. Never pool MAX4466 and MAX9814 training samples. |

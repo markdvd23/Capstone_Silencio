@@ -1,6 +1,6 @@
 # SILENCIO — Handoff
 
-*Last updated 9 Nov 2026. Project conventions and the reasons behind design
+*Last updated 9 Dec 2026. Project conventions and the reasons behind design
 decisions are in [../CLAUDE.md](../CLAUDE.md).*
 
 ## Current status (one paragraph)
@@ -80,11 +80,37 @@ this was written.
 |---|---|---|---|
 | 1 | ESLint: **5 errors, 2 warnings** | `src/context/BuildingContext.jsx:58`, `src/pages/FloorMap.jsx:138`, `src/pages/Locations.jsx:41,45`, `src/pages/Profile.jsx:34` (`react-hooks/set-state-in-effect`); warnings `FloorMap.jsx:144`, `Reports.jsx:36` (`exhaustive-deps`) | The app runs. The rules come from `eslint-plugin-react-hooks` 7. Fix them, or relax the rule in `eslint.config.js`. |
 | 2 | Node 1 (T-01) may still run the pre-RGB single-LED firmware | `silencio-firmware/table-unit` | As of 6 Nov only node 2 was confirmed on RGB. Flash `table01` and check the colours. |
-| 3 | The built-in `check` serial command passes a broken mic | table-unit `main.cpp` (~line 1126) | It says OK for any mean 150–870, so it passed node 1's broken 805. Tighten the range to about 300–500 for the MAX9814. |
+| 3 | ~~The built-in `check` serial command passes a broken mic~~ **Fixed 9 Dec** | table-unit `main.cpp` | Range is now 300–600 (MAX9814 ~400, MAX4466 ~512), so an 805 warns. |
 | 4 | The manuscript List of Tables and TOC page numbers are stale | manuscript | Table 13 is listed on p. 52 but prints on p. 93. Fix by typing, **never** with Word's Update. |
 | 5 | Manuscript Figures 1, 2 and 6 are outdated images | manuscript | 1 and 2 say "LED table indicator" (not RGB). 6 is an AI render with old dBA bands. |
 | 6 | No automated tests | backend and dashboard | `npm test` is a stub. Verification is manual (see below). |
-| 7 | Channel hunting (node with no Wi-Fi) cannot receive the coordinator | table-unit `followCoordinator` | While hunting, the node is heard by the coordinator but hears nothing back (0 LED commands), so it never locks. Joined nodes no longer hunt (4 Dec 2026), so this only matters on a network the node can't join, e.g. campus Wi-Fi. Workaround: `channel <n>` over serial, or give the node the Wi-Fi password. |
+| 7 | A table unit off Wi-Fi cannot receive the coordinator | table unit (ESP8266) | **Cause narrowed 9 Dec:** not the channel search. With both on channel 1, T-01 stopped receiving the moment it left Wi-Fi, while the coordinator kept hearing it. Restarting ESP-NOW did not help. **Worked around** by the coordinator's own network `Silencio-Zone`, which tables join. Root cause still unknown. |
+| 8 | Coordinator → table messages mostly lost | ESP-NOW broadcast | Even joined, T-01 got ~13 of ~100 heartbeats in 2.5 min. Enough to stay linked (40 s window) but it slows red. Now that tables are on the coordinator's network, send verdicts over that Wi-Fi link (UDP) instead. |
+| 9 | Old alerts left open make every new one escalate | data | 4 Dec and 9 Dec 15:23 test alerts were never addressed, so new alerts became high priority / flashing red. Mark old ones addressed on the Alerts page (or `tools/clear-test-data.mjs`) before a demo. |
+
+## Library pilot, T-01 (9 Dec 2026, T.I.P. QC Library)
+
+T-01 and the coordinator on a study table, aircon ~8 steps away blowing over the
+tables, students at the table. All numbers are from the cloud DB on the sensor scale.
+
+- **Network.** On campus Wi-Fi the coordinator worked (156 forwards, 0 failed), but
+  T-01 and it landed on different access points (ch 1 vs 11), so T-01 got
+  6–13 readings/min with 14–36 s gaps. Fixed by the coordinator's own network
+  `Silencio-Zone` (see CLAUDE.md); verified with no hotspot.
+- **Quiet floor:** ~41–43 dBA (home: ~30). Room limit settled at **46.3**.
+  **0 false alarms** in ~30 min of normal library activity (students around).
+- **Planned talk test (2 people, normal voice, 3 × 30 s): not detected.** Talking
+  read only +0.3 dB over quiet (median 43.0 vs 42.7); the classifier marked 5 of 47
+  readings as speech. A paper shield over the mic changed nothing, so direct airflow
+  is not the main cause. Open question: is the room that loud, or is the MAX9814's
+  AGC compressing it? Check with a phone meter beside T-01 (quiet vs talking).
+- **`sample_interval_ms` 500 → 1000** (logged in `settings_audit`). Replay: talk test
+  0 → 1 alert, quiet 0 → 0.
+- **After that, continuous student talk at the table was detected** (alerts 16:44,
+  16:53–17:01, 17:10), confirmed by the team member present.
+- Ideas not done: train the classifier on library samples (`label speech` /
+  `label quiet` on T-01); a start-up limit above 37 until the room floor has 60
+  readings (the 15:23 alert fired in that warm-up).
 
 ## Timing and LEDs (4 Dec 2026)
 
@@ -131,6 +157,10 @@ deployed calibration (offset 50.3, gain 403).
 
 ## Next steps (suggested order)
 
+0. Hardware/network (9 Dec): set your own `ZONE_AP_PASSWORD` and `SETUP_AP_PASSWORD`
+   in both `secrets.h` and reflash; flash T-02 (`table02`) with the zone-network
+   firmware; send LED verdicts over the zone Wi-Fi (bug 8); phone-meter check in
+   the library (pilot notes above).
 1. Align the forms with Table 13 (open item 1). Fill in the cover fields (item 2).
 2. Run the Apps Script and test-submit each form once.
 3. Fix the lint errors. Fill in the README Team table (currently TODO).
