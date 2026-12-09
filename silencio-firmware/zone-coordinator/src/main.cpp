@@ -27,6 +27,23 @@
 #include "secrets.h"
 #include "root_cas.h"
 
+// The zone's own Wi-Fi network, which its table units join. A table unit only
+// hears the coordinator's ESP-NOW (heartbeats, LED verdicts) while it is joined
+// to a network on the coordinator's channel: off Wi-Fi it hears nothing (9 Dec
+// 2026, both on channel 1). Campus Wi-Fi cannot provide that - in the library,
+// T-01 and the coordinator joined "T.I.P.ian Student" through different access
+// points, on channels 1 and 11. An ESP32's own access point always shares the
+// channel of its station connection, so a table joined here is on the right
+// channel wherever campus Wi-Fi puts the coordinator, and never joins the
+// campus network itself. Both boards must use the same name and password.
+#ifndef ZONE_AP_SSID
+#define ZONE_AP_SSID "Silencio-Zone"
+#endif
+#ifndef ZONE_AP_PASSWORD
+#define ZONE_AP_PASSWORD "silencio-zone"   // 8+ characters; override in both secrets.h
+#endif
+static const uint8_t ZONE_AP_MAX_TABLES = 8;
+
 static void runSetupMode(const char* why);
 
 // Cloud backend base URL, e.g. "https://silencio.up.railway.app". Optional in
@@ -809,6 +826,8 @@ static void printStatus() {
                 WiFi.localIP().toString().c_str(), WiFi.channel());
   Serial.print(F("MAC (give this to the table nodes): "));
   Serial.println(WiFi.macAddress());
+  Serial.printf("zone Wi-Fi \"%s\": %u table unit(s) joined\n",
+                ZONE_AP_SSID, (unsigned)WiFi.softAPgetStationNum());
   if (cloudMode()) {
     Serial.printf("server: cloud %s  certificate=%s  clock=%s\n", cloudUrl.c_str(),
                   tlsInsecure ? "NOT CHECKED" : "checked",
@@ -1175,9 +1194,16 @@ void setup() {
   Serial.println(F("SILENCIO zone coordinator"));
   Serial.printf("id=%s building=%s zone=%s\n", COORDINATOR_ID, BUILDING_ID, ZONE_NAME);
 
-  // Station mode for both roles: ESP-NOW rides on the same radio as the Wi-Fi
-  // client, which is why the channel is dictated by the access point.
-  WiFi.mode(WIFI_STA);
+  // Station (to reach the server) plus the zone's own access point (for the
+  // table units, see ZONE_AP_SSID). ESP-NOW rides on the same radio, so the
+  // channel is dictated by the access point the station joins; the zone
+  // network moves to that channel with it, and its tables follow.
+  WiFi.mode(WIFI_AP_STA);
+  if (WiFi.softAP(ZONE_AP_SSID, ZONE_AP_PASSWORD, 1, 0, ZONE_AP_MAX_TABLES)) {
+    Serial.printf("zone Wi-Fi \"%s\" open for table units\n", ZONE_AP_SSID);
+  } else {
+    Serial.println(F("zone Wi-Fi failed to start - tables must share another network"));
+  }
   // Modem sleep must be off. A station associated with an access point powers
   // the radio down between beacons; ESP-NOW frames arriving in those gaps are
   // never heard, so the sender gets no acknowledgement and every send "fails".

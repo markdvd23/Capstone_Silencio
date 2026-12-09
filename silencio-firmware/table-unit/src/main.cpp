@@ -14,6 +14,17 @@ extern "C" {
 // Copy secrets.example.h to secrets.h and fill it in; secrets.h is gitignored.
 #include "secrets.h"
 
+// The coordinator's own Wi-Fi network. Joined in preference to any other: this
+// node only hears the coordinator while joined to a network on its channel, and
+// the coordinator's own network is always on it (see the coordinator's
+// ZONE_AP_SSID). Must match the coordinator's name and password.
+#ifndef ZONE_AP_SSID
+#define ZONE_AP_SSID "Silencio-Zone"
+#endif
+#ifndef ZONE_AP_PASSWORD
+#define ZONE_AP_PASSWORD "silencio-zone"   // 8+ characters; override in both secrets.h
+#endif
+
 // Whether this node should use Wi-Fi at all. Runtime, not compile-time:
 // credentials can arrive over serial long after the build.
 static bool networkEnabled();
@@ -555,6 +566,12 @@ static void tuneTo(uint8_t ch) {
   espnowChannel = ch;
 }
 
+// Off Wi-Fi this node goes on broadcasting but hears nothing back: on 9 Dec
+// 2026, T-01 and the coordinator both on channel 1, the coordinator kept
+// hearing T-01 while T-01's verdicts froze from the moment it left Wi-Fi (last
+// heartbeat 73 s old). Restarting ESP-NOW after leaving did not help. This is
+// HANDOFF bug 7; until it is solved, a table must be joined to a network on the
+// coordinator's channel to receive its LED verdicts.
 static void leaveWifi() {
   WiFi.setAutoReconnect(false);
   WiFi.disconnect();
@@ -825,6 +842,10 @@ static void loadWifiCfg() {
 }
 
 static bool knownPassword(const char* ssid, const char*& pass) {
+  if (strcmp(ssid, ZONE_AP_SSID) == 0) {
+    pass = ZONE_AP_PASSWORD;
+    return true;
+  }
   for (uint8_t i = 0; i < MAX_SAVED; i++) {
     if (wifiList.net[i].ssid[0] && strcmp(wifiList.net[i].ssid, ssid) == 0) {
       pass = wifiList.net[i].pass;
@@ -879,7 +900,12 @@ static void connectBestKnown() {
     for (int i = 0; i < n; i++) {
       const char* pass;
       if (!knownPassword(WiFi.SSID(i).c_str(), pass)) continue;
-      if (WiFi.RSSI(i) > bestRssi) {
+      // The coordinator's own network wins over any stronger one: a phone
+      // hotspot or campus Wi-Fi may be on another channel than the coordinator.
+      bool zone = WiFi.SSID(i) == ZONE_AP_SSID;
+      bool bestIsZone = best >= 0 && WiFi.SSID(best) == ZONE_AP_SSID;
+      if (bestIsZone && !zone) continue;
+      if ((zone && !bestIsZone) || WiFi.RSSI(i) > bestRssi) {
         best = i;
         bestRssi = WiFi.RSSI(i);
         bestPass = pass;
@@ -914,7 +940,8 @@ static void connectBestKnown() {
 }
 
 static void printKnownNetworks() {
-  Serial.println(F("known networks (strongest in range is joined):"));
+  Serial.println(F("known networks (the coordinator's is joined first, else the strongest):"));
+  Serial.printf("  %-32s the coordinator's own (always preferred)\n", ZONE_AP_SSID);
   for (uint8_t i = 0; i < MAX_SAVED; i++) {
     if (wifiList.net[i].ssid[0]) Serial.printf("  %-32s saved on this device\n", wifiList.net[i].ssid);
   }
@@ -1330,7 +1357,10 @@ static void applyCommand(String line) {
       Serial.println(F("  MAX9814 OUT --[220k]--+--[100k]-- GND, tap the junction to ADC."));
     } else if (s.mean <= 8) {
       Serial.println(F("FAIL: pinned at zero. Check OUT is wired to A0, and VDD/GND."));
-    } else if (s.mean < 150 || s.mean > 870) {
+    } else if (s.mean < 300 || s.mean > 600) {
+      // Was 150-870, which passed node 1's MAX9814 at a mean of ~805 (OUT wired
+      // by position, not label - 6 Nov 2026). 300-600 still covers a working
+      // MAX9814 (~400) and a MAX4466 (~512).
       // This used to fall through to "OK: biased mid-range" for any mean above
       // 8, so a MAX4466 with GND and OUT crossed - reading 18-26 and drifting,
       // plainly unconnected - was reported healthy. A real microphone sits

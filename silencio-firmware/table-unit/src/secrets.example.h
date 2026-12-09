@@ -43,3 +43,10 @@
 // line the firmware uses "silencio-setup", which is public in this repo, so set
 // your own before the units go into their casings.
 // #define SETUP_AP_PASSWORD "choose-your-own"
+
+// The coordinator's own Wi-Fi network, which the table units join (it is always
+// on the coordinator's channel). Must be the same in BOTH secrets.h files.
+// Without these lines the firmware uses "Silencio-Zone" / "silencio-zone",
+// which is public in this repo, so set your own before deployment. 8+ characters.
+// #define ZONE_AP_SSID     "Silencio-Zone"
+// #define ZONE_AP_PASSWORD "choose-your-own"
