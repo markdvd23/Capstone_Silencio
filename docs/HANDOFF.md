@@ -85,7 +85,7 @@ this was written.
 | 5 | Manuscript Figures 1, 2 and 6 are outdated images | manuscript | 1 and 2 say "LED table indicator" (not RGB). 6 is an AI render with old dBA bands. |
 | 6 | No automated tests | backend and dashboard | `npm test` is a stub. Verification is manual (see below). |
 | 7 | A table unit off Wi-Fi cannot receive the coordinator | table unit (ESP8266) | **10 Dec:** the table no longer leaves Wi-Fi at all (channel search removed) and moves itself to `Silencio-Zone`; see below. **Cause narrowed 9 Dec:** not the channel search. With both on channel 1, T-01 stopped receiving the moment it left Wi-Fi, while the coordinator kept hearing it. Restarting ESP-NOW did not help. **Worked around** by the coordinator's own network `Silencio-Zone`, which tables join. Root cause still unknown. |
-| 8 | Coordinator → table messages mostly lost | ESP-NOW broadcast | Even joined, T-01 got ~13 of ~100 heartbeats in 2.5 min. Enough to stay linked (40 s window) but it slows red. Now that tables are on the coordinator's network, send verdicts over that Wi-Fi link (UDP) instead. |
+| 8 | ~~Coordinator → table messages mostly lost~~ **Fixed 10 Dec** | table unit + coordinator | Cause: the ESP8266 hears almost nothing while sampling A0 at 4 kHz, and the 1 s capture fills the cycle. Now the table listens 100 ms after each reading and the coordinator answers at once (UDP to the table's IP + ESP-NOW). T-01 receives ~115 messages/min (was 3); UDP 32/32. |
 | 9 | Old alerts left open make every new one escalate | data | 4 Dec and 9 Dec 15:23 test alerts were never addressed, so new alerts became high priority / flashing red. Mark old ones addressed on the Alerts page (or `tools/clear-test-data.mjs`) before a demo. |
 
 ## Library pilot, T-01 (9 Dec 2026, T.I.P. QC Library)
@@ -128,6 +128,13 @@ tables, students at the table. All numbers are from the cloud DB on the sensor s
   This also means a table recovers from any Wi-Fi drop, which it could not before.
 - **No more channel search off Wi-Fi.** It could never succeed (bug 7) and on 10 Dec it
   cut a join to `Silencio-Zone` short. A node with no Wi-Fi now just rejoins every 15 s.
+- **Verdicts now reach the table (bug 8).** The mic sampling also makes the ESP8266
+  deaf to incoming frames: 3 coordinator messages a minute arrived, and a UDP
+  *broadcast* on the zone network did no better (1 of ~60). Now each reading is
+  answered at once by a coordinator task (UDP to the table's address, plus ESP-NOW),
+  and the table listens 100 ms with the mic idle. Measured: 32 of 32 UDP replies,
+  ~115 coordinator messages/min, last one always <10 ms old. This likely explains
+  bug 7 too.
 - **Breadboard:** LEDs dark = short legs not on a ground row; middle LED dark = broken
   jumper on D2 (replaced). Ground: one G jumper to the row/rail with all short legs.
 

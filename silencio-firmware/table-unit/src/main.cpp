@@ -8,6 +8,7 @@ extern "C" {
 #include <EEPROM.h>
 #include <ESP8266WebServer.h>   // phone setup page (cased units have no USB)
 #include <DNSServer.h>
+#include <WiFiUdp.h>     // coordinator heartbeats and LED verdicts over the zone Wi-Fi
 #include <algorithm>
 
 // Wi-Fi credentials, backend address, API key and node identity.
@@ -530,6 +531,53 @@ static void onEspNowRecv(uint8_t* mac, uint8_t* data, uint8_t len) {
   }
 }
 
+// The coordinator also sends its heartbeats and LED verdicts as UDP to this
+// node's address on its zone network, same bytes as the ESP-NOW frames, in
+// reply to each reading (see listenForCoordinator). Wi-Fi frames to a joined
+// station are acknowledged and retried. Both feed onEspNowRecv.
+#ifndef ZONE_UDP_PORT
+#define ZONE_UDP_PORT 4211
+#endif
+static WiFiUDP zoneUdp;
+static bool zoneUdpOpen = false;
+static uint32_t zoneUdpPackets = 0;
+
+// Called between envelope slices too, so a verdict lands within ~20 ms.
+static void pollZoneUdp() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!zoneUdpOpen) zoneUdpOpen = zoneUdp.begin(ZONE_UDP_PORT);
+  if (!zoneUdpOpen) return;
+  uint8_t buf[64];
+  for (uint8_t i = 0; i < 8; i++) {
+    int size = zoneUdp.parsePacket();
+    if (size <= 0) return;
+    int len = zoneUdp.read(buf, sizeof(buf));
+    if (size > (int)sizeof(buf) || len <= 0) continue;
+    zoneUdpPackets++;
+    onEspNowRecv(nullptr, buf, (uint8_t)len);
+  }
+}
+
+// Listens, with the microphone idle, for the coordinator's answer to the
+// reading just sent. The ESP8266 hears almost nothing while A0 is sampled at
+// 4 kHz - the ADC and the radio share circuitry - and the 1 s envelope capture
+// fills nearly the whole cycle. Measured 10 Dec 2026 on T-01: 3 of a few
+// hundred ESP-NOW frames a minute, and UDP to its own address 6 of ~60,
+// while the coordinator heard every reading T-01 sent. The coordinator now
+// replies to each reading at once, so its answer lands in this window.
+static const uint32_t LISTEN_AFTER_SEND_MS = 100;
+
+static void listenForCoordinator() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  uint32_t before = ledCommandsReceived;
+  uint32_t started = millis();
+  while (millis() - started < LISTEN_AFTER_SEND_MS) {
+    pollZoneUdp();
+    if (ledCommandsReceived != before) return;   // our verdict is in
+    delay(5);
+  }
+}
+
 static void espnowSetup() {
   if (esp_now_init() != 0) {
     Serial.println(F("ESP-NOW: init failed — using Wi-Fi only."));
@@ -773,6 +821,7 @@ static void captureEnvelope() {
     envelope[slot] = (uint16_t)(hi - lo);
     // One second of tight ADC reads would otherwise starve the Wi-Fi stack.
     yield();
+    pollZoneUdp();
     // With a capture every second, the loop spends most of its time in here;
     // without this the escalation flicker would freeze for a second at a time.
     driveLed();
@@ -1482,6 +1531,7 @@ static void applyCommand(String line) {
                   (unsigned long)heartbeatsHeard, coordinatorAlive() ? "yes" : "no");
     Serial.printf("led=%s  verdicts received=%lu\n",
                   ledStateName(ledState), (unsigned long)ledCommandsReceived);
+    Serial.printf("of those packets, over the zone Wi-Fi (UDP)=%lu\n", (unsigned long)zoneUdpPackets);
     if (heartbeatsHeard) {
       Serial.printf("last heartbeat %lums ago\n", (unsigned long)(millis() - lastHeartbeatAt));
     }
@@ -1900,6 +1950,7 @@ static void recalcLocalTrigger() {
 
 void loop() {
   handleSerial();
+  pollZoneUdp();
   clearBootCountOnce();
   startupShow();
   driveLed();
@@ -1993,6 +2044,7 @@ void loop() {
       // coordinator is alive — that is what the heartbeat is for — so ask that
       // instead of posting on a fixed cycle regardless.
       bool sent = sendViaEspNow(stats);
+      if (sent) listenForCoordinator();
       if (!onWifiPath) {
         // No Wi-Fi here, so no direct post: the coordinator is the only path.
         Serial.println(coordinatorAlive() ? F("-> coordinator") : F("-> coordinator (searching)"));

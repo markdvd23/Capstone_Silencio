@@ -24,6 +24,7 @@
 #include <time.h>
 #include <WebServer.h>   // phone setup page (a cased coordinator has no USB)
 #include <DNSServer.h>
+#include <WiFiUdp.h>     // heartbeats and LED verdicts to tables on the zone Wi-Fi
 #include "secrets.h"
 #include "root_cas.h"
 
@@ -43,6 +44,52 @@
 #define ZONE_AP_PASSWORD "silencio-zone"   // 8+ characters; override in both secrets.h
 #endif
 static const uint8_t ZONE_AP_MAX_TABLES = 8;
+
+// Each table's LED verdict and a heartbeat also go over the zone network as
+// UDP, same bytes as the ESP-NOW frames, to the table's own address, sent the
+// moment its reading arrives (replyTask): the ESP8266 hears almost nothing
+// while it samples its mic, so it listens briefly right after sending. ESP-NOW
+// broadcasts back to a table arrived about 1 in 8 (9 Dec 2026, T-01: ~13 of
+// ~100 heartbeats in 2.5 min), which delayed red and let it linger. A Wi-Fi
+// *broadcast* did no better (10 Dec: 1 of ~60 a minute arrived) - broadcast
+// frames are never acknowledged or retried, and an access point holds them
+// for its power-save beacon. Unicast frames are acknowledged and retried.
+// ESP-NOW stays as well, for a table not on this network. Same port in the
+// table firmware.
+#ifndef ZONE_UDP_PORT
+#define ZONE_UDP_PORT 4211
+#endif
+static WiFiUDP zoneUdp;
+static uint32_t zoneUdpOk = 0, zoneUdpFail = 0;
+static uint32_t zoneTableIp[ZONE_AP_MAX_TABLES];
+static uint8_t zoneTableCount = 0;
+
+// The joined tables' addresses, from the access point's DHCP leases. Refreshed
+// every 2 s: a lookup per packet is wasted work, and a table that has just
+// joined only needs to wait that long.
+static void refreshZoneTables() {
+  static uint32_t lastAt = 0;
+  if (lastAt && millis() - lastAt < 2000) return;
+  lastAt = millis();
+  zoneTableCount = 0;
+  wifi_sta_list_t stations;
+  esp_netif_sta_list_t withIp;
+  if (esp_wifi_ap_get_sta_list(&stations) != ESP_OK) return;
+  if (esp_netif_get_sta_list(&stations, &withIp) != ESP_OK) return;
+  for (int i = 0; i < withIp.num && zoneTableCount < ZONE_AP_MAX_TABLES; i++) {
+    if (withIp.sta[i].ip.addr) zoneTableIp[zoneTableCount++] = withIp.sta[i].ip.addr;
+  }
+}
+
+static void sendToZone(const uint8_t* data, size_t len) {
+  refreshZoneTables();
+  for (uint8_t i = 0; i < zoneTableCount; i++) {
+    bool ok = zoneUdp.beginPacket(IPAddress(zoneTableIp[i]), ZONE_UDP_PORT);
+    ok = ok && zoneUdp.write(data, len) == len;
+    ok = ok && zoneUdp.endPacket();
+    if (ok) zoneUdpOk++; else zoneUdpFail++;
+  }
+}
 
 static void runSetupMode(const char* why);
 
@@ -531,6 +578,11 @@ struct Slot {
   uint32_t    receivedAt;
   uint32_t    packets;
   NoisePacket packet;
+  // Last LED state the server gave for this table, answered back to the table
+  // with each reading it sends (replyTask). Set from loop(), read by the task.
+  volatile bool    hasLed;
+  volatile uint8_t ledState;
+  volatile bool    replyDue;
 };
 
 static Slot slots[MAX_NODES];
@@ -543,6 +595,43 @@ static uint32_t espnowDuplicates = 0;
 static uint32_t lastForward = 0;
 static uint32_t forwardsOk = 0;
 static uint32_t forwardsFailed = 0;
+
+// Answers each table the moment its reading arrives. A task of its own because
+// loop() can be busy for most of a second in the HTTPS upload, and by then the
+// table has gone back to sampling and cannot hear. Reply over UDP to the
+// table's address (acknowledged, retried) and over ESP-NOW as well.
+static TaskHandle_t replyTaskHandle = nullptr;
+
+static void wakeReplyTask(int slot) {
+  slots[slot].replyDue = true;
+  if (replyTaskHandle) xTaskNotifyGive(replyTaskHandle);
+}
+
+static void replyTask(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    CoordHeartbeat hb;
+    memset(&hb, 0, sizeof(hb));
+    hb.magic = HEARTBEAT_MAGIC;
+    strncpy(hb.coordinator_id, COORDINATOR_ID, sizeof(hb.coordinator_id) - 1);
+    hb.server_ip = (!cloudMode() && serverIpKnown) ? (uint32_t)serverIp : 0;
+    for (int i = 0; i < MAX_NODES; i++) {
+      if (!slots[i].used || !slots[i].replyDue) continue;
+      slots[i].replyDue = false;
+      if (slots[i].hasLed) {
+        LedCommand cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.magic = LED_MAGIC;
+        strncpy(cmd.node_id, slots[i].packet.node_id, sizeof(cmd.node_id) - 1);
+        cmd.led_state = slots[i].ledState;
+        sendToZone((uint8_t*)&cmd, sizeof(cmd));
+        esp_now_send(broadcastMac, (uint8_t*)&cmd, sizeof(cmd));
+      } else {
+        sendToZone((uint8_t*)&hb, sizeof(hb));
+      }
+    }
+  }
+}
 
 // Called from the ESP-NOW driver task. Keep it short: copy and return, do all
 // real work in loop().
@@ -587,6 +676,7 @@ static void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
       slots[i].receivedAt = millis();
       slots[i].pending = true;
       slots[i].packets++;
+      wakeReplyTask(i);
       return;
     }
     if (!slots[i].used && free_slot < 0) free_slot = i;
@@ -601,6 +691,8 @@ static void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
   slots[free_slot].receivedAt = millis();
   slots[free_slot].pending = true;
   slots[free_slot].packets = 1;
+  slots[free_slot].hasLed = false;
+  wakeReplyTask(free_slot);
   Serial.printf("ESP-NOW: new node %s (%s) in slot %d\n", pkt.node_id, pkt.table_name, free_slot);
 }
 
@@ -812,6 +904,12 @@ static void relayLedStates(const String& reply) {
     strncpy(cmd.node_id, nodeId.c_str(), sizeof(cmd.node_id) - 1);
     cmd.led_state = ledStateFromName(state);
     esp_now_send(broadcastMac, (uint8_t*)&cmd, sizeof(cmd));
+    for (int i = 0; i < MAX_NODES; i++) {
+      if (slots[i].used && nodeId == slots[i].packet.node_id) {
+        slots[i].ledState = cmd.led_state;
+        slots[i].hasLed = true;
+      }
+    }
 
     Serial.printf("  led %s -> %s\n", nodeId.c_str(), state.c_str());
     pos = sEnd;
@@ -828,6 +926,7 @@ static void printStatus() {
   Serial.println(WiFi.macAddress());
   Serial.printf("zone Wi-Fi \"%s\": %u table unit(s) joined\n",
                 ZONE_AP_SSID, (unsigned)WiFi.softAPgetStationNum());
+  Serial.printf("zone UDP sent ok=%lu failed=%lu\n", (unsigned long)zoneUdpOk, (unsigned long)zoneUdpFail);
   if (cloudMode()) {
     Serial.printf("server: cloud %s  certificate=%s  clock=%s\n", cloudUrl.c_str(),
                   tlsInsecure ? "NOT CHECKED" : "checked",
@@ -1250,6 +1349,9 @@ void setup() {
     delay(2000);
     ESP.restart();
   }
+  // Before the receive callback, so the first reading already gets an answer.
+  // Core 0 with the Wi-Fi stack; loop() runs on core 1.
+  if (!replyTaskHandle) xTaskCreatePinnedToCore(replyTask, "zoneReply", 4096, nullptr, 5, &replyTaskHandle, 0);
   esp_now_register_recv_cb(onReceive);
 
   // Needed before broadcasting the heartbeat.
