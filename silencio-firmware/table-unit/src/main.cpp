@@ -602,9 +602,13 @@ static void followCoordinator() {
       // and readings arrived in bursts with 10-30 s gaps (4 Dec 2026). Stay,
       // and let the direct-post fallback carry readings meanwhile.
       if (WiFi.status() == WL_CONNECTED) return;
-      if (now - espnowReadyAt < HUNT_START_AFTER_MS) return;
-      if (huntGaveUpAt && now - huntGaveUpAt < HUNT_RETRY_AFTER_MS) return;
-      startHunt(heartbeatsHeard ? "went quiet on the Wi-Fi channel" : "not on the Wi-Fi channel");
+      // Not joined: no longer searching channels. Off Wi-Fi this node hears
+      // nothing from the coordinator on any channel (9 Dec 2026), so a search
+      // could never succeed - and on 10 Dec it started 6 s into a join to the
+      // coordinator's own network, dropped that join, and left T-01 deaf.
+      // maintainWifi rejoins every 15 s instead, the zone network first.
+      // (`channel <n>` still fixes a channel by hand.)
+      (void)now;
       return;
     case CHAN_HUNTING:
       if (heartbeatsHeard && (int32_t)(lastHeartbeatAt - huntStepAt) >= 0) {
@@ -638,15 +642,54 @@ static void followCoordinator() {
 //
 // Used to call WiFi.reconnect() every two seconds, which only ever retries the
 // network the node already had: carried to a different one, it retried forever.
+// On another network and not hearing the coordinator for this long, look for
+// the coordinator's own network and move to it. On 10 Dec 2026 T-01 started
+// before the coordinator, joined campus Wi-Fi (channel 11, coordinator on 1)
+// and, being joined, never looked again: deaf until reset by hand. A joined
+// node does not search channels (see followCoordinator), so this is its only
+// way back. The scan blocks ~2 s, hence not more than once a minute, and only
+// while the coordinator is not heard anyway.
+static const uint32_t ZONE_LOOK_AFTER_MS = 60000;
+static const uint32_t ZONE_LOOK_EVERY_MS = 60000;
+
 static void maintainWifi() {
   static bool wasConnected = false;
   static uint32_t downSince = 0;
   static uint32_t lastScan = 0;
+  static uint32_t joinedAt = 0;
+  static uint32_t lastZoneLook = 0;
   uint32_t now = millis();
 
   if (WiFi.status() == WL_CONNECTED) {
+    if (wasConnected && WiFi.SSID() != ZONE_AP_SSID && !coordinatorAlive() &&
+        now - joinedAt >= ZONE_LOOK_AFTER_MS && now - lastZoneLook >= ZONE_LOOK_EVERY_MS) {
+      lastZoneLook = now;
+      // Up to two scans, as in connectBestKnown: on 10 Dec 2026 the zone
+      // network at -23 dBm was missing from single scans here, twice in a row,
+      // while the `scan` command saw it each time.
+      bool zoneSeen = false;
+      int n = 0;
+      for (uint8_t attempt = 0; attempt < 2 && !zoneSeen; attempt++) {
+        n = WiFi.scanNetworks();
+        for (int i = 0; i < n && !zoneSeen; i++) zoneSeen = WiFi.SSID(i) == ZONE_AP_SSID;
+        WiFi.scanDelete();
+      }
+      if (!zoneSeen)
+        Serial.printf("coordinator not heard on \"%s\", and \"%s\" not in range (%d networks)\n",
+                      WiFi.SSID().c_str(), ZONE_AP_SSID, n);
+      if (zoneSeen) {
+        Serial.printf("coordinator not heard on \"%s\" - moving to \"%s\"\n",
+                      WiFi.SSID().c_str(), ZONE_AP_SSID);
+        wasConnected = false;
+        downSince = now;
+        lastScan = now;
+        connectBestKnown();   // prefers the zone network when it is in range
+        return;
+      }
+    }
     if (!wasConnected) {
       wasConnected = true;
+      joinedAt = now;
       Serial.printf("Wi-Fi joined \"%s\", IP=%s channel=%d\n",
                     WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.channel());
       // A new network may mean a new server address.
@@ -877,6 +920,14 @@ static bool networkEnabled() {
 static void joinNetwork(const char* ssid, const char* pass,
                         int32_t channel = 0, const uint8_t* bssid = nullptr) {
   WiFi.begin(ssid, pass[0] ? pass : nullptr, channel, bssid);
+  // Wait here, with the microphone idle, until the join completes. The mic is
+  // read ~4000 times a second, and that keeps the ESP8266's radio from
+  // finishing a join: on 10 Dec 2026 T-01 joined in 3 s at boot (before
+  // sampling starts) but failed every join while running, 12 tries in a row at
+  // -24 dBm. The same SDK limit is widely reported for tight analogRead()
+  // loops. Costs up to 10 s of readings, and only when the network changes.
+  uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 10000) delay(100);
 }
 
 // Scans, then joins the strongest network it knows. Blocks for the scan, about

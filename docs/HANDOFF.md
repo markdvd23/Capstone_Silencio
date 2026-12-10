@@ -84,7 +84,7 @@ this was written.
 | 4 | The manuscript List of Tables and TOC page numbers are stale | manuscript | Table 13 is listed on p. 52 but prints on p. 93. Fix by typing, **never** with Word's Update. |
 | 5 | Manuscript Figures 1, 2 and 6 are outdated images | manuscript | 1 and 2 say "LED table indicator" (not RGB). 6 is an AI render with old dBA bands. |
 | 6 | No automated tests | backend and dashboard | `npm test` is a stub. Verification is manual (see below). |
-| 7 | A table unit off Wi-Fi cannot receive the coordinator | table unit (ESP8266) | **Cause narrowed 9 Dec:** not the channel search. With both on channel 1, T-01 stopped receiving the moment it left Wi-Fi, while the coordinator kept hearing it. Restarting ESP-NOW did not help. **Worked around** by the coordinator's own network `Silencio-Zone`, which tables join. Root cause still unknown. |
+| 7 | A table unit off Wi-Fi cannot receive the coordinator | table unit (ESP8266) | **10 Dec:** the table no longer leaves Wi-Fi at all (channel search removed) and moves itself to `Silencio-Zone`; see below. **Cause narrowed 9 Dec:** not the channel search. With both on channel 1, T-01 stopped receiving the moment it left Wi-Fi, while the coordinator kept hearing it. Restarting ESP-NOW did not help. **Worked around** by the coordinator's own network `Silencio-Zone`, which tables join. Root cause still unknown. |
 | 8 | Coordinator → table messages mostly lost | ESP-NOW broadcast | Even joined, T-01 got ~13 of ~100 heartbeats in 2.5 min. Enough to stay linked (40 s window) but it slows red. Now that tables are on the coordinator's network, send verdicts over that Wi-Fi link (UDP) instead. |
 | 9 | Old alerts left open make every new one escalate | data | 4 Dec and 9 Dec 15:23 test alerts were never addressed, so new alerts became high priority / flashing red. Mark old ones addressed on the Alerts page (or `tools/clear-test-data.mjs`) before a demo. |
 
@@ -114,6 +114,22 @@ tables, students at the table. All numbers are from the cloud DB on the sensor s
   15 readings, then their floor + 5 (was the fixed 37, under the library's ~41).
   Replay: start-up 15:21–15:35 3 → 0 alerts; talk test and student talk unchanged
   (1 and 8 episodes).
+
+## Table unit network fixes (10 Dec 2026, T-01)
+
+- **Back to the zone network by itself.** T-01 had started before the coordinator,
+  joined campus Wi-Fi (ch 6/11, coordinator on 1) and stayed deaf until fixed by hand.
+  Now, joined to any other network and not hearing the coordinator for 60 s, it scans
+  (up to twice: single scans missed `Silencio-Zone` at -23 dBm) and moves to
+  `Silencio-Zone`. Tested: forced onto campus, back on the zone network in ~1 min.
+- **Rejoining while running was broken.** Joins made after start-up all failed (12 in
+  a row at -24 dBm) while the boot join took 3 s: the 4 kHz mic sampling keeps the
+  ESP8266 from completing a join. `joinNetwork` now waits up to 10 s with the mic idle.
+  This also means a table recovers from any Wi-Fi drop, which it could not before.
+- **No more channel search off Wi-Fi.** It could never succeed (bug 7) and on 10 Dec it
+  cut a join to `Silencio-Zone` short. A node with no Wi-Fi now just rejoins every 15 s.
+- **Breadboard:** LEDs dark = short legs not on a ground row; middle LED dark = broken
+  jumper on D2 (replaced). Ground: one G jumper to the row/rail with all short legs.
 
 ## Timing and LEDs (4 Dec 2026)
 
