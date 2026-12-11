@@ -55,6 +55,8 @@ export function BuildingProvider({ children }) {
 
   useEffect(() => {
     if (!authed) return;
+    // Fetch on login: state is only set once the request settles.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadBuildings().catch(() => {});
   }, [authed, loadBuildings]);
 

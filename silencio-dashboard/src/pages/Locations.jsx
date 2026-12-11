@@ -38,13 +38,12 @@ export default function Locations() {
     }
   }, []);
 
+  // Fetch on mount: state is only set once the request settles.
+  // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load(); }, [load]);
 
-  useEffect(() => {
-    if (!newFloor.building_id && buildings?.length) {
-      setNewFloor((f) => ({ ...f, building_id: buildings[0].id }));
-    }
-  }, [buildings, newFloor.building_id]);
+  // The first building until one is picked; derived, not stored by an effect.
+  const newFloorBuilding = newFloor.building_id || String(buildings?.[0]?.id || "");
 
   const run = async (fn) => {
     setBusy(true);
@@ -66,7 +65,7 @@ export default function Locations() {
   });
 
   const addFloor = () => run(async () => {
-    await api.createFloor({ ...newFloor, level: Number(newFloor.level) || 1 });
+    await api.createFloor({ ...newFloor, building_id: newFloorBuilding, level: Number(newFloor.level) || 1 });
     setNewFloor((f) => ({ ...f, name: "", level: Number(f.level) + 1 }));
   });
 
@@ -233,7 +232,7 @@ export default function Locations() {
             )}
 
             <div className="lo-form">
-              <select style={{ ...input, width: 110 }} value={newFloor.building_id}
+              <select style={{ ...input, width: 110 }} value={newFloorBuilding}
                 onChange={(e) => setNewFloor({ ...newFloor, building_id: e.target.value })}>
                 {(buildings || []).map((b) => <option key={b.id} value={b.id}>{b.id}</option>)}
               </select>
@@ -241,7 +240,7 @@ export default function Locations() {
                 onChange={(e) => setNewFloor({ ...newFloor, name: e.target.value })} />
               <input style={{ ...input, width: 80 }} type="number" placeholder="1" value={newFloor.level}
                 onChange={(e) => setNewFloor({ ...newFloor, level: e.target.value })} />
-              <button style={btn(true)} disabled={busy || !newFloor.building_id || !newFloor.name}
+              <button style={btn(true)} disabled={busy || !newFloorBuilding || !newFloor.name}
                 onClick={addFloor}>Add floor</button>
             </div>
             <p style={{ fontSize: 12, color: T.inkFaint, marginTop: 10, lineHeight: 1.5 }}>

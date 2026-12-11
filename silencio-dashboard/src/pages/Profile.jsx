@@ -32,6 +32,8 @@ export default function Profile() {
   };
 
   useEffect(() => {
+    // Fetch on mount: state is only set once the request settles.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     refreshUser().catch(() => {});          // keep the session user if this fails
     api.myActivity().then(setActivity).catch(() => setActivity(null));
   }, []);

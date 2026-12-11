@@ -131,17 +131,14 @@ export default function FloorMap() {
   // building and the floor list rather than on `data`, because the dashboard
   // re-polls every couple of seconds and resetting the chosen floor that often would
   // yank the map back to the ground floor while someone was working upstairs.
-  const floorKey = (data?.floors || []).map((f) => f.id).join(",");
-  useEffect(() => {
-    const list = data?.floors || [];
-    if (list.length === 0) {
-      setActiveFloor(null);
-      return;
-    }
-    setActiveFloor((current) =>
-      current && list.some((f) => String(f.id) === String(current)) ? current : String(list[0].id)
-    );
-  }, [building?.id, floorKey]);
+  // Derived on each render rather than reset in an effect, so the choice
+  // survives polls and falls back to the lowest floor when it no longer exists.
+  const floorList = data?.floors || [];
+  const shownFloor = floorList.length === 0
+    ? null
+    : activeFloor && floorList.some((f) => String(f.id) === String(activeFloor))
+      ? activeFloor
+      : String(floorList[0].id);
 
   // Seed once per building, from the server, with local positions applied only
   // where a save has not yet succeeded.
@@ -349,8 +346,8 @@ export default function FloorMap() {
   // Tables that have not been assigned a floor still have to appear somewhere,
   // or registering a device would make it vanish from the map. They show on
   // every floor until someone places them.
-  const nodes = activeFloor
-    ? allNodes.filter((n) => !n.floorId || String(n.floorId) === String(activeFloor))
+  const nodes = shownFloor
+    ? allNodes.filter((n) => !n.floorId || String(n.floorId) === String(shownFloor))
     : allNodes;
   const unplaced = floors.length > 1 ? allNodes.filter((n) => !n.floorId).length : 0;
 
@@ -511,7 +508,7 @@ export default function FloorMap() {
             {floors.length > 1 && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 18, flexWrap: "wrap" }}>
                 {floors.map((f) => {
-                  const isActive = String(f.id) === String(activeFloor);
+                  const isActive = String(f.id) === String(shownFloor);
                   const count = allNodes.filter((n) => String(n.floorId) === String(f.id)).length;
                   return (
                     <button key={f.id} onClick={() => { setActiveFloor(String(f.id)); setSel(null); }}

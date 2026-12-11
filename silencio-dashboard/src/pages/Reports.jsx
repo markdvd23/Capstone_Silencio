@@ -33,7 +33,7 @@ export default function Reports() {
     api.listDevices().then(({ devices: d }) => setDevices(d)).catch(() => {});
   }, []);
 
-  const violations = dataWithAck?.violations || [];
+  const violations = useMemo(() => dataWithAck?.violations || [], [dataWithAck]);
   const selected = useMemo(
     () => filterViolations(violations, { from, to, status }),
     [violations, from, to, status]
