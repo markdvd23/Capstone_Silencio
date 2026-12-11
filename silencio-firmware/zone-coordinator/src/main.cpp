@@ -512,6 +512,9 @@ typedef struct __attribute__((packed)) {
   char     table_name[8];
   uint16_t raw_adc;
   uint16_t envelope[ENVELOPE_SLOTS];
+  // Added 11 Dec 2026. Only tables built with BATTERY_ADS1115 send it (128
+  // bytes); the others still send the original 126, read with this as 0.
+  uint16_t battery_mv;
 } NoisePacket;
 
 // Broadcast back to the zone so nodes know the coordinator is alive. Nodes send
@@ -642,7 +645,7 @@ static void replyTask(void*) {
 // that is why.
 static void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
   (void)mac;
-  if (len != (int)sizeof(NoisePacket)) {
+  if (len != (int)sizeof(NoisePacket) && len != (int)sizeof(NoisePacket) - (int)sizeof(uint16_t)) {
     Serial.printf("ESP-NOW: ignoring %d byte packet (expected %u)\n", len, (unsigned)sizeof(NoisePacket));
     return;
   }
@@ -650,7 +653,8 @@ static void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
   espnowReceived++;
 
   NoisePacket pkt;
-  memcpy(&pkt, data, sizeof(pkt));
+  memset(&pkt, 0, sizeof(pkt));   // battery_mv stays 0 for the short packet
+  memcpy(&pkt, data, len);
   pkt.node_id[sizeof(pkt.node_id) - 1] = '\0';
   pkt.table_name[sizeof(pkt.table_name) - 1] = '\0';
 
@@ -751,7 +755,9 @@ static void forwardBatch() {
     readings += String("{\"node_id\":\"") + slots[i].packet.node_id +
                 "\",\"table_name\":\"" + slots[i].packet.table_name +
                 "\",\"raw_adc\":" + slots[i].packet.raw_adc +
-                ",\"envelope\":" + envelopeJson(slots[i].packet.envelope) + "}";
+                ",\"envelope\":" + envelopeJson(slots[i].packet.envelope) +
+                (slots[i].packet.battery_mv
+                   ? String(",\"battery_mv\":") + slots[i].packet.battery_mv : String()) + "}";
     count++;
   }
   readings += ']';

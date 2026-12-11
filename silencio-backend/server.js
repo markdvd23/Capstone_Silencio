@@ -666,6 +666,10 @@ async function ensureNoisePipelineSchema() {
   // unit comes back after a long silence, the run that just ended is filed in
   // device_power_runs. That is the measured run time the manuscript needs.
   await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS power_on_at TIMESTAMPTZ`);
+  // Measured battery voltage, from table units with an ADS1115 (11 Dec 2026).
+  // `battery` (%) is then derived from it; without a reading it stays as set.
+  await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS battery_mv INTEGER`);
+  await db.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS battery_at TIMESTAMPTZ`);
   await db.query(`
     CREATE TABLE IF NOT EXISTS device_power_runs (
       id SERIAL PRIMARY KEY,
@@ -2010,9 +2014,34 @@ async function processReading({ node_id, building_id, table_name, raw_adc, wavef
   }
 }
 
+// 18650 voltage under a light load -> charge %. A Li-ion cell's curve is flat
+// in the middle, so this is a guide (+/- ~10 %), not a fuel gauge.
+const LIION_CURVE = [[4200, 100], [4100, 90], [4000, 80], [3900, 65], [3800, 50],
+                     [3700, 35], [3600, 20], [3500, 10], [3400, 5], [3300, 0]];
+function batteryPercent(mv) {
+  if (mv >= LIION_CURVE[0][0]) return 100;
+  for (let i = 1; i < LIION_CURVE.length; i++) {
+    const [v1, p1] = LIION_CURVE[i - 1];
+    const [v0, p0] = LIION_CURVE[i];
+    if (mv >= v0) return Math.round(p0 + ((mv - v0) * (p1 - p0)) / (v1 - v0));
+  }
+  return 0;
+}
+
+// Out-of-range values mean a wiring fault, not a battery level: ignored.
+async function recordBattery(nodeId, mv) {
+  const v = Number(mv);
+  if (!nodeId || !Number.isInteger(v) || v < 2500 || v > 4500) return;
+  await db.query(
+    `UPDATE devices SET battery_mv = $2, battery_at = NOW(), battery = $3 WHERE node_id = $1`,
+    [nodeId, v, batteryPercent(v)]
+  );
+}
+
 app.post("/api/noise/readings", requireIngestKey, async (req, res) => {
   try {
     const result = await processReading(req.body || {});
+    if (!result.error) await recordBattery(req.body?.node_id, req.body?.battery_mv);
     if (result.error) {
       return res.status(result.status).json({ ok: false, error: result.error });
     }
@@ -2063,6 +2092,7 @@ app.post("/api/noise/readings/batch", requireIngestKey, async (req, res) => {
           error: outcome.error ?? null,
           ...(outcome.data ? { data: outcome.data } : {}),
         });
+        if (!outcome.error) await recordBattery(reading.node_id, reading.battery_mv);
         if (coordinator_id && reading.node_id && !outcome.error) {
           await db.query(
             `UPDATE devices SET coordinator_id = $2 WHERE node_id = $1 AND coordinator_id IS DISTINCT FROM $2`,
@@ -2949,7 +2979,8 @@ app.get("/api/devices", async (req, res) => {
     const r = await db.query(
       `SELECT d.id, d.node_id, d.table_name, d.zone, d.building_id, d.battery,
               d.online, d.disabled, d.last_seen, d.created_at,
-              d.floor_id, d.created_by, d.notes, d.power_on_at,
+              d.floor_id, d.created_by, d.notes, d.power_on_at, d.battery_mv, d.battery_at,
+              (d.battery_at > NOW() - INTERVAL '10 minutes') AS battery_fresh,
               EXTRACT(EPOCH FROM (CASE WHEN d.online THEN NOW() ELSE d.last_seen END)
                                  - d.power_on_at)::int AS run_seconds,
               (SELECT r.seconds FROM device_power_runs r WHERE r.node_id = d.node_id
@@ -2969,7 +3000,8 @@ app.get("/api/devices", async (req, res) => {
        LEFT JOIN noise_readings n ON n.node_id = d.node_id
        GROUP BY d.id, d.node_id, d.table_name, d.zone, d.building_id, d.battery,
                 d.online, d.disabled, d.last_seen, d.created_at,
-                d.floor_id, d.created_by, d.notes, d.power_on_at, f.name, f.level
+                d.floor_id, d.created_by, d.notes, d.power_on_at, d.battery_mv, d.battery_at,
+                f.name, f.level
        ORDER BY d.created_at DESC`
     );
     res.json({ ok: true, devices: r.rows });

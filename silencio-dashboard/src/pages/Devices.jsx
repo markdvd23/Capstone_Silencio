@@ -391,6 +391,15 @@ export default function Devices() {
                           last run {fmtDuration(n.last_run_seconds)}
                         </span>
                       )}
+                      {/* Measured battery, from units with an ADS1115. Shown
+                          only while fresh: an old voltage is not today's charge. */}
+                      {n.battery_fresh && n.battery_mv && (
+                        <span style={{ display: "block", fontSize: 11, fontWeight: 600, marginTop: 2,
+                          color: n.battery <= 20 ? T.red : n.battery <= 40 ? T.yellow : T.inkSoft }}
+                          title="Measured battery voltage; % is approximate for an 18650">
+                          battery {n.battery}% · {(n.battery_mv / 1000).toFixed(2)} V
+                        </span>
+                      )}
                     </span>
                   </span>
                   <div style={{ display: "flex", gap: 8, justifySelf: "end" }}>

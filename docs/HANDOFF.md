@@ -135,6 +135,12 @@ tables, students at the table. All numbers are from the cloud DB on the sensor s
   and the table listens 100 ms with the mic idle. Measured: 32 of 32 UDP replies,
   ~115 coordinator messages/min, last one always <10 ms old. This likely explains
   bug 7 too.
+- **Why normal talk was missed in the open area (phone meter, 10 Dec).** Open areas of
+  the library read **65–71 dB** on a phone app with nobody talking (aircon); a closed
+  room read **38 dB**. Normal conversation (~60 dB) is *below* the open-area background,
+  so it adds almost nothing (T-01 saw +0.3 dB) - the room, not the mic or the code.
+  T-01 reads ~21 dB under the phone, as at home (3 Dec). Scope for the paper/pilot:
+  enclosed or designated quiet areas; open areas only catch talk louder than the room.
 - **Breadboard:** LEDs dark = short legs not on a ground row; middle LED dark = broken
   jumper on D2 (replaced). Ground: one G jumper to the row/rail with all short legs.
 
@@ -182,6 +188,36 @@ deployed calibration (offset 50.3, gain 403).
   calibration" wording. A phone meter is itself only accurate to a few dB.
 
 ## Next steps (suggested order)
+
+**11 Dec results (T-01 in the library's open area, in an open-top box lid):**
+- Real student conversations detected three times (16:26, 16:34, 16:44): steady red
+  while talking, off ~15 s after it stopped; no false alarms in the quiet stretches.
+  Sensor quiet floor ~37 (9 Dec: 41-43). Also detected with T-01 out of the lid.
+- **Aircon filter test: small gain, not adopted.** Quiet 16:17-16:21 vs talk 16:32-16:42:
+  talk +2.3 dB typical as now, high-passed 300/800 Hz +2.2-2.4 dB; loudest 10 %
+  +3.3 -> +4.5 dB; overlap 54 % -> 44 %. Rhythm (envelope cv) 0.14 -> 0.32 is the
+  strong separator and the classifier already uses it. `hptest` (off by default) can
+  be removed. Lid vs no lid A/B not done (talk during it).
+- **Next idea:** the speech-reading rule needs +5 dB over the room floor while open-area
+  talk is ~+2.4 dB typical. Replay 9-11 Dec readings at +5/+4/+3 and adopt only if it
+  catches talk sooner with no new false alarms.
+- **Battery (drafted, untested):** ADS1115 on D6/D7 behind `-D BATTERY_ADS1115`;
+  coordinator accepts 126- and 128-byte packets; server `battery_mv`/`battery_at`,
+  % from an 18650 curve; Devices page shows it when <10 min old. Parts still needed:
+  18650 x4, holders, ME6211, switch, 100k resistors (perfboard optional).
+  Order when wiring: coordinator before any table built with the flag, then deploy.
+
+**START HERE next session (planned 10 Dec for the following day): open-area detection.**
+The pilot tables are in open areas (65–71 dB on a phone, above normal talk).
+1. **Aircon-noise filter test (~30 min).** Add a test mode on T-01 that measures the
+   envelope both as now and high-passed (aircon rumble removed), print both, then
+   1 min quiet + 1 min normal talk at the table. Adopt the filtered version only if
+   it clearly separates talk from quiet. Changes the measurement, so step 2 follows.
+2. **Retrain on library samples (~15 min)** with `label speech` / `label quiet` on
+   T-01; report CV accuracy honestly.
+3. **Mic placement:** table centre, out of the aircon airflow, foam windscreen.
+Panel framing meanwhile: talk quieter than the room is not heard at the next table;
+the system targets talk that rises above the room (loud student talk was caught).
 
 0. Hardware/network (9 Dec): set your own `ZONE_AP_PASSWORD` and `SETUP_AP_PASSWORD`
    in both `secrets.h` and reflash; flash T-02 (`table02`) with the zone-network

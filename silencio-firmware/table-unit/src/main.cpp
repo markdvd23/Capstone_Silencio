@@ -32,16 +32,16 @@ static bool networkEnabled();
 static void connectBestKnown();
 static void runSetupMode();
 
-// No battery reporting, deliberately.
+// Battery voltage, only in builds with -D BATTERY_ADS1115 (drafted 11 Dec 2026,
+// before the cells arrived; untested on hardware).
 //
-// The ESP8266 has exactly one ADC. Reading the supply voltage needs
-// ADC_MODE(ADC_VCC), which repurposes that ADC internally and requires A0 to be
-// left unconnected — but A0 is the microphone input. The two cannot coexist on
-// this board, so the unit has no way to measure its own battery.
-//
-// The dashboard shows "last seen" instead. If a future revision adds a second
-// ADC or an external fuel gauge, add the field to the POST body in
-// postReading() and restore the indicator in the UI.
+// The ESP8266 has exactly one ADC and the microphone uses it (A0), so the
+// battery is read through an ADS1115 on I2C: SDA = D6, SCL = D7 (D1, D2 and D5
+// drive the LEDs), ADDR to G (address 0x48). The 18650 (up to 4.2 V) reaches
+// the ADS1115's AIN0 through two 100 kOhm resistors, which halve it: the input
+// must stay below the ADS1115's own 3.3 V supply. Without the module the
+// server still measures run time from when the unit starts and stops
+// reporting.
 
 // The ESP8266 ADC is 10-bit: analogRead() returns 0..1023, never more.
 static const int ADC_MAX = 1023;
@@ -186,6 +186,13 @@ static volatile bool announcedServerIsNew = false;
 static Calib calib;
 static uint16_t burst[BURST_SAMPLES];
 static uint16_t envelope[ENVELOPE_SLOTS];
+// `hptest` (11 Dec 2026): the same envelope with low frequencies removed, for
+// comparison only - never sent. In the library's open areas the aircon keeps
+// the room at 65-71 dB (phone), above normal talk, and most of that noise is
+// expected below speech (~300 Hz up). One-pole high-pass at ~300 and ~800 Hz.
+static uint16_t envelopeHp3[ENVELOPE_SLOTS];
+static uint16_t envelopeHp8[ENVELOPE_SLOTS];
+static bool hpTest = false;
 static String cmdLine;
 
 // ---- ESP-NOW uplink to the zone coordinator ----
@@ -198,7 +205,17 @@ typedef struct __attribute__((packed)) {
   char     table_name[8];
   uint16_t raw_adc;
   uint16_t envelope[ENVELOPE_SLOTS];
+  uint16_t battery_mv;   // 0 = not measured; sent only by BATTERY_ADS1115 builds
 } NoisePacket;
+
+// Without a battery reading the old 126-byte packet is sent, so this firmware
+// keeps working with a coordinator that predates the battery field (which
+// rejects any other size). The coordinator accepts both.
+#ifdef BATTERY_ADS1115
+static const uint8_t NOISE_PACKET_LEN = sizeof(NoisePacket);
+#else
+static const uint8_t NOISE_PACKET_LEN = sizeof(NoisePacket) - sizeof(uint16_t);
+#endif
 
 // Heartbeat broadcast by the coordinator, mirrored from
 // zone-coordinator/src/main.cpp.
@@ -770,6 +787,79 @@ static void maintainWifi() {
 // Broadcasts one reading. There is no acknowledgement, so success here only
 // means the frame was queued; whether the coordinator is actually listening is
 // answered by its heartbeat.
+// Last battery reading in millivolts, 0 when not measured.
+static uint16_t batteryMv = 0;
+
+#ifdef BATTERY_ADS1115
+#include <Wire.h>
+static const uint8_t ADS_ADDR = 0x48;
+static const uint8_t ADS_SDA = 12;   // D6
+static const uint8_t ADS_SCL = 13;   // D7
+static const float BATTERY_DIVIDER = 2.0f;   // two equal resistors
+static const uint32_t BATTERY_EVERY_MS = 30000;
+static bool adsReady = false;
+
+static bool adsWrite(uint8_t reg, uint16_t v) {
+  Wire.beginTransmission(ADS_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(v >> 8));
+  Wire.write((uint8_t)v);
+  return Wire.endTransmission() == 0;
+}
+
+static bool adsRead(uint8_t reg, int16_t& v) {
+  Wire.beginTransmission(ADS_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(ADS_ADDR, (uint8_t)2) != 2) return false;
+  v = (int16_t)((Wire.read() << 8) | Wire.read());
+  return true;
+}
+
+// One single-shot conversion of AIN0 against GND, +/-4.096 V range, 128 SPS.
+// Returns the voltage at the pin in millivolts, or -1.
+static int32_t adsMillivolts() {
+  const uint16_t cfg = 0x8000      // start a conversion
+                     | (0x4 << 12) // AIN0 vs GND
+                     | (0x1 << 9)  // +/-4.096 V: 0.125 mV per count
+                     | (0x1 << 8)  // single-shot
+                     | (0x4 << 5)  // 128 samples/s, ~8 ms
+                     | 0x3;        // comparator off
+  if (!adsWrite(0x01, cfg)) return -1;
+  delay(10);
+  int16_t raw;
+  if (!adsRead(0x00, raw)) return -1;
+  return raw < 0 ? 0 : (int32_t)raw / 8;
+}
+
+// Median of five, so a Wi-Fi burst dipping the supply mid-read is ignored.
+static void readBattery() {
+  static uint32_t lastAt = 0;
+  if (lastAt && millis() - lastAt < BATTERY_EVERY_MS) return;
+  lastAt = millis();
+  if (!adsReady) {
+    Wire.begin(ADS_SDA, ADS_SCL);
+    Wire.beginTransmission(ADS_ADDR);
+    adsReady = Wire.endTransmission() == 0;
+    if (!adsReady) {
+      Serial.println(F("battery: no ADS1115 at 0x48 (check SDA=D6, SCL=D7, ADDR=G)"));
+      return;
+    }
+  }
+  int32_t v[5];
+  for (uint8_t i = 0; i < 5; i++) {
+    v[i] = adsMillivolts();
+    if (v[i] < 0) { adsReady = false; batteryMv = 0; return; }
+  }
+  std::sort(v, v + 5);
+  int32_t mv = (int32_t)(v[2] * BATTERY_DIVIDER);
+  // Outside what an 18650 can show means a wiring fault, not a battery level.
+  batteryMv = (mv >= 2500 && mv <= 4500) ? (uint16_t)mv : 0;
+}
+#else
+static void readBattery() {}
+#endif
+
 static bool sendViaEspNow(const BurstStats& stats) {
   if (!espnowReady) return false;
 
@@ -779,6 +869,7 @@ static bool sendViaEspNow(const BurstStats& stats) {
   strncpy(pkt.table_name, TABLE_NAME, sizeof(pkt.table_name) - 1);
   pkt.raw_adc = (uint16_t)(stats.p2p < 0 ? 0 : stats.p2p);
   memcpy(pkt.envelope, envelope, sizeof(pkt.envelope));
+  pkt.battery_mv = batteryMv;
 
   // Send the same reading a few times, spaced out.
   //
@@ -795,7 +886,7 @@ static bool sendViaEspNow(const BurstStats& stats) {
   bool anySent = false;
   for (uint8_t attempt = 0; attempt < ESPNOW_REPEATS; attempt++) {
     if (attempt) delay(ESPNOW_REPEAT_GAP_MS);
-    if (esp_now_send(broadcastMac, (uint8_t*)&pkt, sizeof(pkt)) == 0) anySent = true;
+    if (esp_now_send(broadcastMac, (uint8_t*)&pkt, NOISE_PACKET_LEN) == 0) anySent = true;
   }
   if (!anySent) return false;
   espnowSent++;
@@ -806,9 +897,14 @@ static bool sendViaEspNow(const BurstStats& stats) {
 // Peak-to-peak rather than RMS because it is one subtraction, and the server
 // only cares about the SHAPE of the rise and fall, not its absolute units.
 static void captureEnvelope() {
+  // High-pass state, carried across slots. y = a*(y + x - x_prev), a = RC/(RC+dt),
+  // dt = 250 us: a = 0.68 at 300 Hz, 0.44 at 800 Hz (x256 fixed point).
+  int prev = -1;
+  int32_t y3 = 0, y8 = 0;
   for (uint16_t slot = 0; slot < ENVELOPE_SLOTS; slot++) {
     int lo = ADC_MAX;
     int hi = 0;
+    int32_t lo3 = 100000, hi3 = -100000, lo8 = 100000, hi8 = -100000;
     uint32_t next = micros();
     for (uint16_t i = 0; i < ENVELOPE_SLOT_SAMPLES; i++) {
       while ((int32_t)(micros() - next) < 0) {
@@ -817,8 +913,22 @@ static void captureEnvelope() {
       int v = analogRead(A0);
       if (v < lo) lo = v;
       if (v > hi) hi = v;
+      if (hpTest) {
+        if (prev < 0) prev = v;
+        y3 = ((y3 + ((int32_t)(v - prev) << 4)) * 174) >> 8;   // x16 for resolution
+        y8 = ((y8 + ((int32_t)(v - prev) << 4)) * 113) >> 8;
+        prev = v;
+        if (y3 < lo3) lo3 = y3;
+        if (y3 > hi3) hi3 = y3;
+        if (y8 < lo8) lo8 = y8;
+        if (y8 > hi8) hi8 = y8;
+      }
     }
     envelope[slot] = (uint16_t)(hi - lo);
+    if (hpTest) {
+      envelopeHp3[slot] = (uint16_t)((hi3 - lo3) >> 4);
+      envelopeHp8[slot] = (uint16_t)((hi8 - lo8) >> 4);
+    }
     // One second of tight ADC reads would otherwise starve the Wi-Fi stack.
     yield();
     pollZoneUdp();
@@ -826,6 +936,26 @@ static void captureEnvelope() {
     // without this the escalation flicker would freeze for a second at a time.
     driveLed();
   }
+}
+
+// One line per reading in `hptest`: mean and modulation (std/mean) of each
+// envelope, so quiet and talk can be compared per version offline.
+static String envelopeJson();
+static void printHpTest() {
+  const uint16_t* envs[3] = { envelope, envelopeHp3, envelopeHp8 };
+  float m[3], cv[3];
+  for (uint8_t k = 0; k < 3; k++) {
+    float sum = 0, sq = 0;
+    for (uint16_t i = 0; i < ENVELOPE_SLOTS; i++) { sum += envs[k][i]; sq += (float)envs[k][i] * envs[k][i]; }
+    m[k] = sum / ENVELOPE_SLOTS;
+    float var = sq / ENVELOPE_SLOTS - m[k] * m[k];
+    cv[k] = m[k] > 0 ? sqrtf(var > 0 ? var : 0) / m[k] : 0;
+  }
+  Serial.printf("HP bb=%.1f/%.2f h3=%.1f/%.2f h8=%.1f/%.2f\n", m[0], cv[0], m[1], cv[1], m[2], cv[2]);
+  // The envelope as sent, so stretches of a recording can be labelled afterwards
+  // and stored as training samples (the server keeps only features per reading).
+  Serial.print(F("ENV "));
+  Serial.println(envelopeJson());
 }
 
 static String envelopeJson() {
@@ -1246,7 +1376,8 @@ static void postReading(const BurstStats& stats) {
                 "\",\"raw_adc\":" + String(stats.p2p, 1) +
                 ",\"zcr\":" + String(stats.zcr, 4) +
                 ",\"envelope_cv\":" + String(stats.envelopeCv, 4) +
-                ",\"envelope\":" + envelopeJson() + "}";
+                ",\"envelope\":" + envelopeJson() +
+                (batteryMv ? String(",\"battery_mv\":") + batteryMv : String()) + "}";
   int code = http.POST(body);
   String reply = (code == 200) ? http.getString() : String();
   http.end();
@@ -1523,6 +1654,22 @@ static void applyCommand(String line) {
     Serial.printf("broadcast on channel %d, esp_now_send rc=%d, %u bytes\n",
                   WiFi.channel(), rc, (unsigned)sizeof(pkt));
     Serial.println(F("Check the coordinator console for a 'new node' line."));
+  } else if (lower == F("battery")) {
+#ifdef BATTERY_ADS1115
+    adsReady = false;          // re-detect, in case it was just wired
+    Wire.begin(ADS_SDA, ADS_SCL);
+    Wire.beginTransmission(ADS_ADDR);
+    adsReady = Wire.endTransmission() == 0;
+    int32_t pin = adsReady ? adsMillivolts() : -1;
+    if (pin < 0) {
+      Serial.println(F("battery: no ADS1115 at 0x48 (check SDA=D6, SCL=D7, ADDR=G, VDD=3V)"));
+    } else {
+      Serial.printf("battery: ADS1115 pin %ld mV -> battery %ld mV (divider x%.1f)\n",
+                    (long)pin, (long)(pin * BATTERY_DIVIDER), BATTERY_DIVIDER);
+    }
+#else
+    Serial.println(F("battery: not in this build (add -D BATTERY_ADS1115 in platformio.ini)"));
+#endif
   } else if (lower == F("espnow")) {
     Serial.println(F("--- ESP-NOW (broadcast) ---"));
     Serial.printf("ready=%s  readings broadcast=%lu\n",
@@ -1590,6 +1737,9 @@ static void applyCommand(String line) {
         joinNetwork(wifiList.net[0].ssid, wifiList.net[0].pass);
       }
     }
+  } else if (lower == F("hptest")) {
+    hpTest = !hpTest;
+    Serial.printf("hptest %s: each reading also prints 'HP bb=mean/cv h3=... h8=...'\n", hpTest ? "on" : "off");
   } else if (lower == F("scan")) {
     // What this node can actually hear, marked where it is a known network.
     // Does not disconnect: an associated station can still scan.
@@ -1956,6 +2106,8 @@ void loop() {
   driveLed();
   followCoordinator();
 
+  readBattery();
+
   static uint32_t lastRoomCalc = 0;
   if (millis() - lastRoomCalc >= ROOM_RECALC_MS) {
     lastRoomCalc = millis();
@@ -2024,6 +2176,7 @@ void loop() {
       // One second of loudness shape, captured immediately before sending so
       // the envelope describes the moment being reported.
       captureEnvelope();
+      if (hpTest) printHpTest();
 
       // Broadcast to the coordinator. There is no acknowledgement, so the node
       // cannot tell whether anyone is listening — which is why it still posts
